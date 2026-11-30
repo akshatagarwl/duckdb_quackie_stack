@@ -1,8 +1,531 @@
 #include "chatlog_macros.hpp"
 
+#include "duckdb/catalog/default/default_table_functions.hpp"
+#include "duckdb/parser/parsed_data/create_macro_info.hpp"
+
+// The reader is SQL. Each macro is one SELECT:
+//
+//   chatlog_lines        one row per log line, with the byte offset of the line
+//   read_session_records the same lines with a disposition (the ledger)
+//   read_session_events  the event table: one row per message part
+//   list_sessions        one row per document (a session or a sub-agent)
+//   read_session         duck_blocks, built from events (and list_sessions)
+//
+// read_session needs the markdown and duck_block_utils extensions. The others need only json.
+// A macro parameter replaces an unqualified column of the same name, so columns named
+// filename or runtime are always qualified here.
+
 namespace duckdb {
 
+// clang-format off
+static const char *LINES_SQL = R"SQL(
+WITH files AS (
+    SELECT t.filename AS fn, t.content AS body
+    FROM read_text(src) t
+    WHERE NOT contains(t.filename, '/subagents/')
+       OR (subagents AND starts_with(parse_filename(t.filename), 'agent-'))
+), split AS (
+    SELECT fn, string_split(body, chr(10)) AS ls FROM files
+), numbered AS (
+    SELECT fn, unnest(ls) AS line_text, generate_subscripts(ls, 1) AS source_seq FROM split
+), offsets AS (
+    -- source_offset is the byte offset of the line: cof's seq
+    SELECT fn, source_seq, line_text,
+           (sum(strlen(line_text) + 1) OVER (PARTITION BY fn ORDER BY source_seq) - strlen(line_text) - 1)::BIGINT AS source_offset
+    FROM numbered
+), parsed AS (
+    SELECT *, CASE WHEN json_valid(line_text) THEN line_text::JSON END AS jj
+    FROM offsets
+    WHERE trim(line_text, E' \t\r') <> ''
+), named AS (
+    SELECT *, contains(fn, '/subagents/') AS is_sub,
+           regexp_extract(fn, '([^/]+)/subagents/', 1) AS root_id
+    FROM parsed
+)
+SELECT fn AS filename,
+       CASE WHEN is_sub THEN root_id || '/' || parse_filename(fn, true) ELSE parse_filename(fn, true) END AS session_id,
+       source_seq::BIGINT AS source_seq, source_offset, line_text,
+       CASE WHEN json_type(jj) = 'OBJECT' THEN jj END AS j
+FROM named
+)SQL";
+
+static const char *RECORDS_SQL = R"SQL(
+WITH typed AS (
+    SELECT l.*, l.j ->> '$.type' AS record_type,
+           CASE l.j ->> '$.type' WHEN 'attachment' THEN l.j ->> '$.attachment.type'
+                                 WHEN 'system' THEN l.j ->> '$.subtype' END AS record_subtype
+    FROM chatlog_lines(src, subagents := subagents) l
+)
+SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.j ->> '$.uuid' AS source_id,
+       t.record_type, t.record_subtype,
+       CASE
+         WHEN t.j IS NULL THEN 'invalid'
+         WHEN t.record_type IN ('user', 'assistant') THEN 'emitted'
+         WHEN t.record_type = 'attachment' THEN
+           CASE WHEN t.record_subtype IN ('queued_command', 'prompt_snapshot', 'skill_listing') THEN 'emitted'
+                WHEN t.record_subtype IN (
+                  'advisor_tool', 'agent_listing_delta', 'auto_mode', 'command_permissions', 'compact_file_reference',
+                  'credential_org', 'critical_system_reminder', 'date', 'deferred_tools_delta', 'deferred_tools_record',
+                  'edited_text_file', 'environment', 'file', 'hook_additional_context', 'hook_success', 'instructions',
+                  'invoked_skills', 'mcp_instructions_delta', 'model', 'remote_session_change', 'session_context',
+                  'silent_turn_reminder', 'total_tokens_reminder') THEN 'ignored'
+                ELSE 'unknown' END
+         WHEN t.record_type IN (
+             'agent-name', 'ai-title', 'api-request', 'api-request-blob', 'api-request-shape', 'artifact-autoreact-ledger',
+             'artifact-comment-monitor', 'atis-latch', 'bridge-session', 'continued-in', 'cost-state', 'custom-title',
+             'data-flow-incomplete', 'data-flow-records', 'derived-from', 'failed', 'file-history-delta',
+             'file-history-snapshot', 'fork-context-ref', 'frame-link', 'history-suppression', 'isolation-latch',
+             'last-prompt', 'launched', 'mode', 'permission-mode', 'pr-link', 'progress', 'queue-operation', 'result',
+             'session-owner', 'started', 'summary', 'system', 'tools-used') THEN 'ignored'
+         ELSE 'unknown'
+       END AS disposition,
+       t.line_text AS record, t.filename
+FROM typed t
+)SQL";
+
+static const char *EVENTS_SQL = R"SQL(
+WITH ln AS MATERIALIZED (
+    SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.source_offset, l.j,
+           l.j ->> '$.type' AS rtype, l.j ->> '$.attachment.type' AS atype,
+           parse_filename(l.filename, true) AS stem
+    FROM chatlog_lines(src, subagents := subagents) l
+    WHERE l.j ->> '$.type' IN ('user', 'assistant', 'attachment')
+      AND CASE WHEN runtime IN ('auto', 'claude-code') THEN true
+               ELSE error('chatlog: unsupported runtime ' || runtime || ' (v1 reads claude-code)') END
+), msg AS (
+    SELECT *,
+           CASE json_type(j, '$.message.content')
+             WHEN 'VARCHAR' THEN [json_object('type', 'text', 'text', j ->> '$.message.content')]
+             WHEN 'ARRAY' THEN CAST(j -> '$.message.content' AS JSON[])
+             ELSE []::JSON[] END AS parts
+    FROM ln WHERE rtype IN ('user', 'assistant')
+), rec AS (
+    SELECT *,
+           trim(array_to_string(list_transform(list_filter(parts, lambda p: p ->> '$.type' = 'text'),
+                                               lambda p: p ->> '$.text'), ''), E' \t\r\n') AS text_all,
+           len(list_filter(parts, lambda p: p ->> '$.type' = 'tool_result')) > 0 AS has_result,
+           j ->> '$.origin.kind' AS origin,
+           coalesce(j ->> '$.isMeta' = 'true', false) AS is_meta,
+           coalesce(j ->> '$.isSidechain' = 'true', false) AS is_side,
+           coalesce(j ->> '$.isCompactSummary' = 'true', false) AS is_compact,
+           j ->> '$.promptId' AS prompt_id
+    FROM msg
+), opener AS (
+    SELECT fn, prompt_id, min(source_seq) AS source_seq FROM rec
+    WHERE rtype = 'user' AND prompt_id IS NOT NULL GROUP BY fn, prompt_id
+), urec AS (
+    SELECT r.*,
+           CASE
+             WHEN r.is_compact THEN NULL
+             WHEN r.origin = 'human' THEN 'turn'
+             WHEN r.has_result OR o.source_seq IS NULL THEN NULL
+             -- logs without origin.kind: plain typed text still opens a turn
+             WHEN r.origin IS NULL AND NOT r.is_meta AND NOT r.is_side AND r.text_all <> ''
+                  AND NOT regexp_matches(r.text_all, '^(<|\[Request interrupted|Another Claude session|Caveat:)') THEN 'turn'
+             ELSE 'run' END AS trig,
+           CASE
+             WHEN r.is_compact THEN 'harness'
+             WHEN r.origin = 'human' THEN 'user'
+             WHEN r.origin IN ('peer', 'coordinator') THEN 'peer'
+             WHEN r.origin IS NOT NULL OR r.is_meta THEN 'harness'
+             WHEN r.is_side THEN 'peer'
+             WHEN starts_with(r.text_all, 'Another Claude session') THEN 'peer'
+             WHEN regexp_matches(r.text_all, '^(<|\[Request interrupted|Caveat:)') THEN 'harness'
+             ELSE 'user' END AS who,
+           -- cof indexes no text doc for text that is only injected blocks
+           trim(regexp_replace(r.text_all,
+                '<cross-session-message\b[^>]*>.*?</cross-session-message>|<agent-message\b[^>]*>.*?</agent-message>|<task-notification\b[^>]*>.*?</task-notification>|<system-reminder\b[^>]*>.*?</system-reminder>',
+                '', 'gs'), E' \t\r\n') <> '' AS has_own_text
+    FROM rec r LEFT JOIN opener o ON o.fn = r.fn AND o.source_seq = r.source_seq
+    WHERE r.rtype = 'user'
+), upart AS (
+    SELECT *, unnest(parts) AS part, generate_subscripts(parts, 1) - 1 AS i FROM urec
+), ures AS (
+    SELECT *, CASE WHEN json_type(part, '$.content') = 'ARRAY' AND json_array_length(part, '$.content') > 0
+                   THEN CAST(part -> '$.content' AS JSON[]) ELSE [part -> '$.content'] END AS subs
+    FROM upart WHERE part ->> '$.type' = 'tool_result'
+), usub AS (
+    SELECT *, unnest(subs) AS sub, generate_subscripts(subs, 1) - 1 AS n FROM ures
+), apart AS (
+    SELECT *, unnest(parts) AS part, generate_subscripts(parts, 1) - 1 AS i,
+           j ->> '$.message.model' AS mdl
+    FROM rec WHERE rtype = 'assistant'
+), ev AS (
+    -- user text, images and compaction summaries
+    SELECT fn, sid, source_seq, source_offset, (i * 1000)::BIGINT AS source_part, j,
+           CASE WHEN i = 0 THEN trig END AS trig,
+           who AS actor,
+           CASE WHEN is_compact THEN 'compaction' ELSE 'message' END AS kind,
+           NULL::VARCHAR AS tool, NULL::VARCHAR AS call_id,
+           CASE WHEN part ->> '$.type' = 'text' THEN 'markdown' ELSE 'json' END AS format,
+           CASE WHEN part ->> '$.type' = 'text' THEN part ->> '$.text' ELSE part::VARCHAR END AS content,
+           CASE WHEN i = 0 THEN json_object('origin', origin, 'meta', is_meta)::VARCHAR END AS data,
+           CASE WHEN NOT is_side AND part ->> '$.type' = 'text' AND text_all <> '' AND (is_compact OR has_own_text)
+                THEN stem || ':' || source_offset END AS cof_doc_id,
+           NULL::VARCHAR AS mid
+    FROM upart WHERE part ->> '$.type' IS DISTINCT FROM 'tool_result'
+    UNION ALL
+    -- tool results: one event per sub-part
+    SELECT fn, sid, source_seq, source_offset, (i * 1000 + n)::BIGINT, j, NULL, 'tool', 'tool_result', NULL,
+           part ->> '$.tool_use_id',
+           CASE WHEN sub IS NULL OR json_type(sub) = 'VARCHAR' OR sub ->> '$.type' = 'text' THEN 'text' ELSE 'json' END,
+           CASE WHEN json_type(sub) = 'VARCHAR' THEN sub ->> '$' WHEN sub ->> '$.type' = 'text' THEN sub ->> '$.text'
+                ELSE sub::VARCHAR END,
+           json_object('is_error', part -> '$.is_error')::VARCHAR,
+           CASE WHEN NOT is_side AND trim(CASE json_type(part, '$.content')
+                       WHEN 'VARCHAR' THEN part ->> '$.content'
+                       WHEN 'ARRAY' THEN array_to_string(list_transform(list_filter(subs, lambda s: s ->> '$.type' = 'text'),
+                                                                       lambda s: s ->> '$.text'), '')
+                       ELSE '' END, E' \t\r\n') <> ''
+                THEN stem || ':' || source_offset || '#tr' || i END,
+           NULL
+    FROM usub
+    UNION ALL
+    -- assistant parts
+    SELECT fn, sid, source_seq, source_offset, (i * 1000)::BIGINT, j, NULL,
+           CASE WHEN part ->> '$.type' = 'advisor_tool_result' THEN 'tool' ELSE 'agent' END,
+           CASE part ->> '$.type' WHEN 'text' THEN 'message' WHEN 'thinking' THEN 'thinking' WHEN 'tool_use' THEN 'tool_call'
+                WHEN 'server_tool_use' THEN 'tool_call' WHEN 'advisor_tool_result' THEN 'tool_result' ELSE 'other' END,
+           part ->> '$.name', coalesce(part ->> '$.id', part ->> '$.tool_use_id'),
+           CASE part ->> '$.type' WHEN 'text' THEN 'markdown' WHEN 'thinking' THEN 'text' ELSE 'json' END,
+           CASE part ->> '$.type' WHEN 'text' THEN part ->> '$.text' WHEN 'thinking' THEN part ->> '$.thinking'
+                WHEN 'advisor_tool_result' THEN (part -> '$.content')::VARCHAR WHEN 'tool_use' THEN NULL
+                WHEN 'server_tool_use' THEN NULL ELSE part::VARCHAR END,
+           CASE
+             WHEN part ->> '$.type' IN ('tool_use', 'server_tool_use') THEN
+               json_object('input', part -> '$.input', 'record', CASE WHEN i = 0 THEN
+                 json_object('model', mdl, 'usage', j -> '$.message.usage', 'stop_reason', j ->> '$.message.stop_reason') END)::VARCHAR
+             WHEN i = 0 THEN json_object('record',
+                 json_object('model', mdl, 'usage', j -> '$.message.usage', 'stop_reason', j ->> '$.message.stop_reason'))::VARCHAR
+           END,
+           CASE WHEN NOT is_side AND mdl IS DISTINCT FROM '<synthetic>' THEN
+             CASE WHEN part ->> '$.type' = 'text' AND text_all <> '' THEN stem || ':' || source_offset
+                  WHEN part ->> '$.type' = 'tool_use' THEN stem || ':' || source_offset || '#tu' || i END END,
+           coalesce(j ->> '$.message.id', 'line-' || source_seq)
+    FROM apart
+    UNION ALL
+    -- queued input
+    SELECT fn, sid, source_seq, source_offset, 0, j,
+           CASE WHEN j ->> '$.attachment.origin.kind' = 'human' THEN 'turn' END,
+           CASE j ->> '$.attachment.origin.kind' WHEN 'human' THEN 'user' WHEN 'peer' THEN 'peer' ELSE 'harness' END,
+           'message', NULL, NULL,
+           CASE WHEN json_type(j, '$.attachment.prompt') = 'VARCHAR' THEN 'markdown' ELSE 'json' END,
+           CASE WHEN json_type(j, '$.attachment.prompt') = 'VARCHAR' THEN j ->> '$.attachment.prompt'
+                ELSE (j -> '$.attachment.prompt')::VARCHAR END,
+           json_object('origin', j ->> '$.attachment.origin.kind', 'queued', true)::VARCHAR,
+           NULL, NULL
+    FROM ln WHERE rtype = 'attachment' AND atype = 'queued_command'
+    UNION ALL
+    -- system prompt and skill list, only when the text changes
+    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'system', kd, NULL, NULL, 'markdown', body, NULL, NULL, NULL
+    FROM (
+        SELECT *, CASE atype WHEN 'prompt_snapshot' THEN 'system_prompt' ELSE 'skill_list' END AS kd,
+               CASE WHEN atype = 'skill_listing' THEN j ->> '$.attachment.content'
+                    WHEN json_type(j, '$.attachment.systemPrompt') = 'ARRAY'
+                    THEN array_to_string(CAST(j -> '$.attachment.systemPrompt' AS VARCHAR[]), chr(10))
+                    ELSE j ->> '$.attachment.systemPrompt' END AS body
+        FROM ln WHERE rtype = 'attachment' AND atype IN ('prompt_snapshot', 'skill_listing')
+    )
+    QUALIFY body IS DISTINCT FROM lag(body) OVER (PARTITION BY fn, atype ORDER BY source_seq)
+), usage AS (
+    -- one row per model message: its last record has the final counts
+    SELECT fn, mid, arg_max(j, source_seq) AS lj, min(source_seq * 1000000 + source_part) AS first_key
+    FROM ev WHERE mid IS NOT NULL GROUP BY fn, mid
+), numbered AS (
+    SELECT *, row_number() OVER (PARTITION BY fn ORDER BY source_seq, source_part) AS seq FROM ev
+), turned AS (
+    SELECT *, count(*) FILTER (trig = 'turn') OVER (PARTITION BY fn ORDER BY seq) AS tn FROM numbered
+), ran AS (
+    SELECT *, count(*) FILTER (trig = 'run') OVER (PARTITION BY fn, tn ORDER BY seq) AS rn FROM turned
+), flagged AS (
+    SELECT *, kind IN ('system_prompt', 'skill_list')
+              AND row_number() OVER (PARTITION BY fn, kind ORDER BY seq) = 1 AS startup
+    FROM ran
+)
+SELECT f.sid AS session_id, 'claude-code' AS runtime, f.seq, f.sid || ':' || f.seq || '#' || f.source_part AS doc_id,
+       f.j ->> '$.uuid' AS source_id, f.source_seq, f.source_part, f.source_offset,
+       f.j ->> '$.parentUuid' AS parent_source_id, f.j ->> '$.timestamp' AS ts,
+       CASE WHEN f.startup OR f.tn = 0 THEN NULL ELSE f.tn END AS turn,
+       CASE WHEN f.startup THEN NULL WHEN f.tn = 0 THEN nullif(f.rn, 0) ELSE f.rn END AS run,
+       f.trig AS trigger, f.actor, f.kind, f.tool, f.call_id, f.format, f.content, f.data,
+       u.lj ->> '$.message.model' AS model,
+       try_cast(u.lj ->> '$.message.usage.input_tokens' AS BIGINT) AS tokens_input,
+       try_cast(u.lj ->> '$.message.usage.output_tokens' AS BIGINT) AS tokens_output,
+       try_cast(u.lj ->> '$.message.usage.cache_read_input_tokens' AS BIGINT) AS tokens_cache_read,
+       try_cast(u.lj ->> '$.message.usage.cache_creation_input_tokens' AS BIGINT) AS tokens_cache_write,
+       f.cof_doc_id, f.fn AS filename
+FROM flagged f
+LEFT JOIN usage u ON u.fn = f.fn AND u.mid = f.mid AND u.first_key = f.source_seq * 1000000 + f.source_part
+ORDER BY f.fn, f.seq
+)SQL";
+
+static const char *SESSIONS_SQL = R"SQL(
+WITH rl AS MATERIALIZED (
+    SELECT * FROM read_session_records(src, subagents := subagents)
+), r AS (
+    SELECT rl.filename AS fn, rl.session_id AS sid, rl.source_seq, rl.disposition, rl.record_type,
+           CASE WHEN rl.disposition <> 'invalid' THEN rl.record::JSON END AS j
+    FROM rl
+), s AS (
+    SELECT fn, sid,
+           coalesce(arg_max(coalesce(j ->> '$.customTitle', j ->> '$.agentName'), source_seq)
+                      FILTER (record_type IN ('custom-title', 'agent-name')),
+                    arg_max(j ->> '$.aiTitle', source_seq) FILTER (record_type = 'ai-title')) AS title,
+           min(j ->> '$.timestamp') AS started_at, max(j ->> '$.timestamp') AS ended_at,
+           arg_min(j ->> '$.cwd', source_seq) AS cwd,
+           arg_max(j ->> '$.gitBranch', source_seq) AS git_branch,
+           count(*) FILTER (disposition = 'unknown') AS unknown_records,
+           count(*) FILTER (disposition = 'invalid') AS invalid_records
+    FROM r GROUP BY fn, sid
+), meta AS (
+    -- the [n] makes a literal path a glob, so a missing file gives no rows
+    SELECT regexp_replace(m.filename, '\.meta\.json$', '.jsonl') AS fn, m.content::JSON AS mj
+    FROM read_text(CASE WHEN typeof(src) = 'VARCHAR'
+                        THEN [regexp_replace(src::VARCHAR, '\.jsonl$', '.meta.jso[n]')]
+                        ELSE list_transform(TRY_CAST(src AS VARCHAR[]), lambda p: regexp_replace(p, '\.jsonl$', '.meta.jso[n]')) END) m
+    WHERE subagents AND ends_with(m.filename, '.meta.json')
+), calls AS (
+    SELECT call_id, min(sid) AS sid FROM (
+        SELECT sid, unnest(list_transform(
+                   list_filter(CAST(j -> '$.message.content' AS JSON[]), lambda p: p ->> '$.type' = 'tool_use'),
+                   lambda p: p ->> '$.id')) AS call_id
+        FROM r WHERE record_type = 'assistant' AND json_type(j, '$.message.content') = 'ARRAY'
+    ) GROUP BY call_id
+)
+SELECT s.sid AS session_id, 'claude-code' AS runtime,
+       coalesce(s.title, m.mj ->> '$.description') AS title,
+       CASE WHEN contains(s.fn, '/subagents/')
+            THEN coalesce(c.sid, regexp_extract(s.fn, '([^/]+)/subagents/', 1)) END AS parent_session_id,
+       m.mj ->> '$.toolUseId' AS parent_call_id, m.mj ->> '$.agentType' AS agent_type,
+       s.started_at, s.ended_at, s.cwd, s.git_branch, s.unknown_records, s.invalid_records, s.fn AS filename
+FROM s
+LEFT JOIN meta m ON m.fn = s.fn
+LEFT JOIN calls c ON c.call_id = m.mj ->> '$.toolUseId'
+ORDER BY s.fn
+)SQL";
+
+static const char *BLOCKS_SQL = R"SQL(
+WITH e AS MATERIALIZED (
+    SELECT x.* EXCLUDE (filename), x.filename AS fn
+    FROM read_session_events(src, runtime := runtime, subagents := subagents) x
+), sess AS (
+    SELECT y.* EXCLUDE (filename), y.filename AS fn
+    FROM list_sessions(src, subagents := subagents) y
+    WHERE y.filename IN (SELECT e.fn FROM e)
+), opener AS (
+    SELECT fn, turn, min(source_seq) AS source_seq FROM e WHERE trigger = 'turn' AND turn IS NOT NULL GROUP BY fn, turn
+), flag AS (
+    SELECT e.*,
+           coalesce(e.source_seq = o.source_seq AND e.actor = 'user' AND e.kind = 'message', false) AS is_opener
+    FROM e LEFT JOIN opener o ON o.fn = e.fn AND o.turn = e.turn
+), place AS (
+    -- p is the sort key of a block in the tree, lv its level
+    SELECT *,
+           CASE WHEN turn IS NULL AND run IS NULL THEN [2, seq]
+                WHEN turn IS NULL THEN [3, run, 1, seq]
+                WHEN is_opener THEN [4, turn, 1, seq]
+                WHEN run = 0 THEN [4, turn, 2, 1, seq]
+                ELSE [4, turn, 3, run, 1, seq] END AS p,
+           CASE WHEN turn IS NULL OR is_opener THEN 2 ELSE 3 END AS lv
+    FROM flag
+), calls AS (
+    SELECT * FROM place WHERE kind = 'tool_call' AND call_id IS NOT NULL
+    QUALIFY row_number() OVER (PARTITION BY fn, call_id ORDER BY seq) = 1
+), car AS MATERIALIZED (
+    -- a result sits under its call when both are in the same segment
+    SELECT x.* EXCLUDE (p, lv),
+           CASE WHEN c.seq IS NOT NULL THEN list_concat(c.p, [2, x.seq]) ELSE x.p END AS p,
+           CASE WHEN c.seq IS NOT NULL THEN c.lv + 1 ELSE x.lv END AS lv,
+           x.kind = 'tool_result' AND c.seq IS NULL AS late,
+           coalesce(x.kind = 'message' AND x.format = 'markdown' AND trim(x.content, E' \t\r\n') <> ''
+                    AND (list_contains(parse_messages, x.actor) OR list_contains(parse_messages, 'all')), false) AS parsed
+    FROM place x
+    LEFT JOIN calls c ON x.kind = 'tool_result' AND c.fn = x.fn AND c.call_id = x.call_id
+         AND c.turn IS NOT DISTINCT FROM x.turn AND c.run IS NOT DISTINCT FROM x.run AND c.seq < x.seq
+), carriers AS (
+    -- exactly one block per event holds every event column
+    SELECT fn,
+           CASE WHEN late OR kind = 'compaction' THEN list_append(p, 1) ELSE p END AS k,
+           CASE WHEN kind = 'message' AND actor = 'agent' THEN CASE WHEN parsed THEN 'div' ELSE 'paragraph' END
+                WHEN kind IN ('message', 'compaction') THEN 'blockquote'
+                WHEN kind = 'tool_call' THEN 'section' WHEN kind = 'tool_result' THEN 'code'
+                WHEN kind = 'skill_list' THEN 'list' ELSE 'paragraph' END AS element_type,
+           CASE WHEN NOT (parsed OR kind = 'skill_list') THEN content END AS content,
+           lv + late::INT AS level,
+           'text' AS encoding,
+           map_from_entries(list_filter([
+             {'k': 'event', 'v': kind}, {'k': 'seq', 'v': seq::VARCHAR}, {'k': 'source_id', 'v': source_id},
+             {'k': 'source_seq', 'v': source_seq::VARCHAR}, {'k': 'source_part', 'v': source_part::VARCHAR},
+             {'k': 'source_offset', 'v': source_offset::VARCHAR}, {'k': 'parent_source_id', 'v': parent_source_id},
+             {'k': 'ts', 'v': ts}, {'k': 'trigger', 'v': trigger}, {'k': 'actor', 'v': actor}, {'k': 'tool', 'v': tool},
+             {'k': 'call_id', 'v': call_id}, {'k': 'format', 'v': format}, {'k': 'data', 'v': data},
+             {'k': 'model', 'v': model}, {'k': 'tokens_input', 'v': tokens_input::VARCHAR},
+             {'k': 'tokens_output', 'v': tokens_output::VARCHAR}, {'k': 'tokens_cache_read', 'v': tokens_cache_read::VARCHAR},
+             {'k': 'tokens_cache_write', 'v': tokens_cache_write::VARCHAR}, {'k': 'cof_doc_id', 'v': cof_doc_id},
+             {'k': 'role', 'v': CASE WHEN kind IN ('tool_call', 'tool_result', 'thinking', 'compaction', 'error', 'system_prompt') THEN kind
+                                     WHEN kind = 'skill_list' THEN 'skills' END},
+             {'k': 'speaker', 'v': CASE WHEN kind = 'message' AND actor <> 'agent' THEN actor END},
+             {'k': 'source_text', 'v': CASE WHEN parsed OR kind = 'skill_list' THEN content END}
+           ], lambda a: a.v IS NOT NULL)) AS attributes
+    FROM car
+), params AS (
+    SELECT fn, p, lv, map_entries((data::JSON -> '$.input')::MAP(VARCHAR, JSON)) AS kv
+    FROM car WHERE kind = 'tool_call' AND json_type(data::JSON, '$.input') = 'OBJECT'
+         AND len(json_keys(data::JSON, '$.input')) > 0
+), par AS (
+    SELECT fn, p, lv, n, entry.key AS key,
+           CASE WHEN json_type(entry.value) = 'VARCHAR' THEN entry.value ->> '$' ELSE entry.value::VARCHAR END AS s
+    FROM (SELECT fn, p, lv, unnest(kv) AS entry, generate_subscripts(kv, 1) AS n FROM params)
+), skills AS (
+    SELECT fn, p, lv, rtrim(item, E'\n') AS item, n
+    FROM (SELECT fn, p, lv, unnest(l[2:]) AS item, generate_subscripts(l[2:], 1) AS n
+          FROM (SELECT fn, p, lv, string_split(chr(10) || content, chr(10) || '- ') AS l FROM car WHERE kind = 'skill_list'))
+), pm AS (
+    SELECT fn, p, lv, seq, u.element_order AS o, u.kind AS kd, u.element_type AS t, u.level AS l, u.content AS c,
+           u.attributes AS a, u.encoding AS enc
+    FROM (SELECT fn, p, lv, seq, unnest(parse_markdown_to_duck_blocks(content)) AS u FROM car WHERE parsed)
+), pg AS (
+    SELECT *, sum((kd = 'block')::INT) OVER (PARTITION BY fn, p ORDER BY o) AS bi FROM pm
+), pw AS (
+    SELECT *, max(CASE WHEN kd = 'block' THEN l END) OVER (PARTITION BY fn, p, bi) AS bl FROM pg
+), pf AS (
+    -- block level only: inline rows fold back into their block as markdown
+    SELECT fn, p, lv, seq, bi, any_value(t) FILTER (kd = 'block') AS t, any_value(bl) AS l,
+           any_value(c) FILTER (kd = 'block') AS c, any_value(a) FILTER (kd = 'block') AS a,
+           any_value(enc) FILTER (kd = 'block') AS enc, count(*) - 1 AS ni,
+           rtrim(duck_blocks_to_md(list(struct_pack(kind := kd, element_type := t, "content" := c,
+                 "level" := (CASE WHEN kd = 'block' THEN 1 ELSE l - bl + 1 END)::INT, "encoding" := enc,
+                 attributes := a, element_order := o) ORDER BY o)), E'\n') AS folded
+    FROM pw GROUP BY fn, p, lv, seq, bi
+), pmin AS (
+    SELECT fn, p, min(try_cast(a['heading_level'] AS INT)) AS mh FROM pf WHERE t = 'heading' GROUP BY fn, p
+), segs AS (
+    SELECT DISTINCT fn, turn, run FROM car WHERE run IS NOT NULL AND NOT is_opener
+), turns AS (
+    SELECT fn, turn, coalesce(
+             left(trim(split_part(trim(min(content) FILTER (trigger = 'turn' AND format = 'markdown'), E' \t\r\n'), chr(10), 1)), 50),
+             'turn') AS title
+    FROM e WHERE turn IS NOT NULL GROUP BY fn, turn
+), b(fn, k, element_type, content, level, encoding, attributes) AS (
+    SELECT * FROM carriers
+    UNION ALL
+    SELECT fn, list_append(p, 0), 'page_break', NULL, lv, 'text', MAP {'trigger': 'compaction', 'derived': 'true'}
+    FROM car WHERE kind = 'compaction'
+    UNION ALL
+    SELECT fn, p, 'section', NULL, lv, 'text', MAP {'role': 'tool_result_late', 'derived': 'true'} FROM car WHERE late
+    UNION ALL
+    SELECT fn, list_append(p, 0), 'heading', coalesce(tool, 'tool') || ' result', lv + 1, 'text',
+           MAP {'heading_level': '4', 'id': 'result-' || seq, 'derived': 'true'} FROM car WHERE late
+    UNION ALL
+    SELECT fn, list_append(p, 0), 'heading',
+           coalesce(tool, 'tool') || coalesce(' · ' || left(trim(split_part(coalesce(
+               data::JSON ->> '$.input.description',
+               nullif(regexp_extract(coalesce(data::JSON ->> '$.input.file_path', data::JSON ->> '$.input.path'), '[^/]+$'), ''),
+               data::JSON ->> '$.input.skill', data::JSON ->> '$.input.to', data::JSON ->> '$.input.command'), chr(10), 1)), 50), ''),
+           lv + 1, 'text', MAP {'heading_level': '4', 'id': 'call-' || seq, 'derived': 'true'}
+    FROM car WHERE kind = 'tool_call'
+    UNION ALL
+    SELECT fn, list_append(p, 1), 'list', NULL, lv + 1, 'text',
+           MAP {'list_type': 'definition', 'role': 'parameters', 'derived': 'true'} FROM params
+    UNION ALL
+    SELECT fn, list_concat(p, [1, n, 0]), 'list_item', key, lv + 2, 'text', MAP {'role': 'term', 'derived': 'true'} FROM par
+    UNION ALL
+    SELECT fn, list_concat(p, [1, n, 1]), 'list_item',
+           CASE WHEN length(s) <= 80 AND NOT contains(s, chr(10)) THEN s END, lv + 2, 'text',
+           MAP {'role': 'definition', 'derived': 'true'} FROM par
+    UNION ALL
+    SELECT fn, list_concat(p, [1, n, 1, 0]), 'code', s, lv + 3, 'text', MAP {'derived': 'true'}
+    FROM par WHERE NOT (length(s) <= 80 AND NOT contains(s, chr(10)))
+    UNION ALL
+    SELECT fn, list_append(p, n), 'list_item', item, lv + 1, 'text',
+           MAP {'name': regexp_extract(item, '^(\S+?):?(\s|$)', 1), 'derived': 'true'} FROM skills
+    UNION ALL
+    SELECT f.fn, list_append(f.p, f.bi::BIGINT), f.t,
+           CASE WHEN f.ni = 0 THEN f.c
+                WHEN f.t = 'heading' THEN regexp_replace(f.folded, '^#+ +', '')
+                WHEN f.t = 'list_item' THEN regexp_replace(f.folded, '^\s*([-*+]|\d+[.)]) +', '')
+                ELSE f.folded END,
+           f.lv + f.l,
+           CASE WHEN f.ni > 0 AND f.t <> 'heading' THEN 'markdown' ELSE coalesce(f.enc, 'text') END,
+           map_concat(coalesce(f.a, MAP {}),
+               CASE WHEN f.t = 'heading' THEN MAP {'heading_level': least(4 + try_cast(f.a['heading_level'] AS INT) - m.mh, 6)::VARCHAR,
+                                                   'id': 'h-' || f.seq || '-' || f.bi} ELSE MAP {} END,
+               MAP {'derived': 'true'})
+    FROM pf f LEFT JOIN pmin m ON m.fn = f.fn AND m.p = f.p
+    UNION ALL
+    SELECT fn, [0], 'document', NULL, 0, 'text', map_from_entries(list_filter([
+             {'k': 'session_id', 'v': session_id}, {'k': 'runtime', 'v': 'claude-code'}, {'k': 'title', 'v': title},
+             {'k': 'parent_session_id', 'v': parent_session_id}, {'k': 'parent_call_id', 'v': parent_call_id},
+             {'k': 'agent_type', 'v': agent_type}, {'k': 'cwd', 'v': cwd}, {'k': 'git_branch', 'v': git_branch}
+           ], lambda a: a.v IS NOT NULL))
+    FROM sess
+    UNION ALL
+    SELECT fn, [0, 1], 'page_break', NULL, 1, 'text', MAP {'trigger': 'start', 'derived': 'true'} FROM sess
+    UNION ALL
+    SELECT fn, [1], 'heading', coalesce(title, 'claude-code session'), 1, 'text',
+           MAP {'heading_level': '1', 'id': 'session', 'derived': 'true'} FROM sess
+    UNION ALL
+    SELECT DISTINCT fn, [2], 'section', NULL, 1, 'text', MAP {'role': 'startup', 'derived': 'true'}
+    FROM car WHERE turn IS NULL AND run IS NULL
+    UNION ALL
+    SELECT DISTINCT fn, [2, 0], 'heading', 'Startup', 2, 'text', MAP {'heading_level': '2', 'id': 'startup', 'derived': 'true'}
+    FROM car WHERE turn IS NULL AND run IS NULL
+    UNION ALL
+    SELECT fn, [4, turn], 'section', NULL, 1, 'text',
+           MAP {'role': 'turn', 'id': 't' || turn, 'turn': turn::VARCHAR, 'derived': 'true'} FROM turns
+    UNION ALL
+    SELECT fn, [4, turn, 0], 'heading', title, 2, 'text',
+           MAP {'heading_level': '2', 'id': 't' || turn || '-h', 'derived': 'true'} FROM turns
+    UNION ALL
+    -- the response of a turn, and runs inside a turn or before the first turn
+    SELECT fn, CASE WHEN turn IS NULL THEN [3, run] WHEN run = 0 THEN [4, turn, 2] ELSE [4, turn, 3, run] END,
+           'section', NULL, CASE WHEN turn IS NULL THEN 1 ELSE 2 END, 'text',
+           CASE WHEN run = 0 THEN MAP {'role': 'response', 'id': 't' || turn || '-r', 'derived': 'true'}
+                ELSE MAP {'role': 'run', 'id': 't' || coalesce(turn, 0) || '-run' || run, 'run': run::VARCHAR, 'derived': 'true'} END
+    FROM segs
+    UNION ALL
+    SELECT fn, CASE WHEN turn IS NULL THEN [3, run, 0] ELSE [4, turn, 3, run, 0] END,
+           'heading', 'Run ' || run, CASE WHEN turn IS NULL THEN 2 ELSE 3 END, 'text',
+           MAP {'heading_level': CASE WHEN turn IS NULL THEN '2' ELSE '3' END,
+                'id': 't' || coalesce(turn, 0) || '-run' || run || '-h', 'derived': 'true'}
+    FROM segs WHERE run > 0
+), ordered AS (
+    SELECT 'block' AS kind, element_type, content, level::INT AS level, encoding, attributes,
+           (row_number() OVER (PARTITION BY fn ORDER BY k) - 1)::INT AS element_order, fn
+    FROM b
+)
+SELECT COLUMNS(lambda col: filename OR col <> 'filename')
+FROM (SELECT o.kind, o.element_type, o.content, o.level, o.encoding, o.attributes, o.element_order, o.fn AS filename
+      FROM ordered o) final
+ORDER BY ALL
+)SQL";
+// clang-format on
+
+static const DefaultTableMacro CHATLOG_MACROS[] = {
+    {DEFAULT_SCHEMA, "chatlog_lines", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, LINES_SQL},
+    {DEFAULT_SCHEMA, "read_session_records", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, RECORDS_SQL},
+    {DEFAULT_SCHEMA,
+     "read_session_events",
+     {"src", nullptr},
+     {{"runtime", "'auto'"}, {"subagents", "true"}, {nullptr, nullptr}},
+     EVENTS_SQL},
+    {DEFAULT_SCHEMA, "list_sessions", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, SESSIONS_SQL},
+    {DEFAULT_SCHEMA,
+     "read_session",
+     {"src", nullptr},
+     {{"runtime", "'auto'"},
+      {"subagents", "true"},
+      {"parse_messages", "['user', 'agent']"},
+      {"filename", "true"},
+      {nullptr, nullptr}},
+     BLOCKS_SQL},
+};
+
 void RegisterChatlogMacros(ExtensionLoader &loader) {
+	for (auto &macro : CHATLOG_MACROS) {
+		auto info = DefaultTableFunctionGenerator::CreateTableMacroInfo(macro);
+		loader.RegisterFunction(*info);
+	}
 }
 
 } // namespace duckdb

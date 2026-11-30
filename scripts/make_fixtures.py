@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Write the synthetic Claude Code fixtures under test/data/claude/. No real log text."""
+import json
+import pathlib
+
+SID = "11111111-2222-3333-4444-555555555555"
+ROOT = pathlib.Path(__file__).resolve().parent.parent / "test" / "data" / "claude" / "proj"
+N = [0]
+
+
+def rec(type_, **kw):
+    N[0] += 1
+    out = {"type": type_, "uuid": f"u{N[0]:03d}", "parentUuid": f"u{N[0]-1:03d}",
+           "timestamp": f"2026-01-01T00:00:{N[0]:02d}.000Z", "sessionId": SID, "isSidechain": False}
+    out.update(kw)
+    return out
+
+
+def user(content, pid=None, origin=None, **kw):
+    r = rec("user", message={"role": "user", "content": content}, **kw)
+    if pid:
+        r["promptId"] = pid
+    if origin:
+        r["origin"] = {"kind": origin}
+    return r
+
+
+def asst(mid, part, out=1, stop=None, **kw):
+    return rec("assistant", message={"id": mid, "role": "assistant", "model": "model-x", "content": [part],
+               "stop_reason": stop, "usage": {"input_tokens": 10 + out // 10, "output_tokens": out,
+               "cache_read_input_tokens": 100, "cache_creation_input_tokens": 50}}, **kw)
+
+
+def text(t):
+    return {"type": "text", "text": t}
+
+
+def call(cid, name, **inp):
+    return {"type": "tool_use", "id": cid, "name": name, "input": inp}
+
+
+def result(cid, content):
+    return {"type": "tool_result", "tool_use_id": cid, "content": content, "is_error": False}
+
+
+def att(type_, **kw):
+    return rec("attachment", attachment={"type": type_, **kw})
+
+
+def write(path, records, tail=""):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    path.write_text(body + tail, encoding="utf-8")
+
+
+parent = [
+    {"type": "mode", "mode": "normal", "sessionId": SID},
+    {"type": "custom-title", "customTitle": "Fixture session", "sessionId": SID},
+    att("prompt_snapshot", systemPrompt=["You are a test agent.", "Be brief é."]),
+    att("skill_listing", content="- alpha: does a\n- beta: does b\n  continued\n"),
+    user("Please **list** files 🦆", "p1", "human", cwd="/work/proj", gitBranch="main"),
+    asst("msg_1", {"type": "thinking", "thinking": "I will look."}, out=5),
+    asst("msg_1", text("# Plan\n\nI run **two** calls.\n\n- one\n- two\n\n|a|b|\n|-|-|\n|1|2|"), out=9),
+    asst("msg_1", call("toolu_1", "Bash", command="ls", description="List files"), out=20),
+    asst("msg_1", call("toolu_2", "Read", file_path="/x/a.txt"), out=21, stop="tool_use"),
+    user([result("toolu_2", [text("picture:"), {"type": "image", "source": {"type": "base64", "data": "aGk="}}])], "p1"),
+    user([result("toolu_1", "a.txt\nb.txt")], "p1"),
+    asst("msg_2", call("toolu_agent", "Agent", description="Count", prompt="Count the files",
+                       subagent_type="general-purpose"), out=30, stop="tool_use"),
+    user([result("toolu_agent", "2 files")], "p1", toolUseResult={"agentId": "a1"}),
+    asst("msg_2b", text("Done. Two files."), out=4, stop="end_turn"),
+    user('Another Claude session sent a message:\n<cross-session-message from="x">hi from peer</cross-session-message>',
+         "p2", "peer", isMeta=True),
+    asst("msg_3", text("Reply to peer"), out=3),
+    asst("msg_3", call("toolu_3", "Bash", command="sleep 1"), out=8, stop="tool_use"),
+    user("<task-notification><task-id>z</task-id><summary>bg done</summary></task-notification>",
+         "p3", "task-notification"),
+    user([result("toolu_3", "late output")], "p3"),
+    asst("msg_4", text("noted"), out=2, stop="end_turn"),
+    rec("system", subtype="compact_boundary"),
+    user("Summary of earlier work: files listed.", "p3", isCompactSummary=True),
+    rec("mystery-record"),
+    att("queued_command", prompt="also do X", origin={"kind": "human"}, commandMode="prompt"),
+    asst("msg_5", text("ok X"), out=2, stop="end_turn"),
+    att("total_tokens_reminder"),
+    att("brand_new_attachment"),
+]
+write(ROOT / f"{SID}.jsonl", parent, tail='{"type":"user","uuid"')
+
+sub = ROOT / SID / "subagents"
+N[0] = 100
+side = dict(isSidechain=True, agentId="a1")
+write(sub / "agent-a1.jsonl", [
+    user("Count the files", "s1", **side),
+    asst("msg_s1", call("toolu_s1", "Bash", command="ls | wc -l"), out=6, stop="tool_use", **side),
+    user([result("toolu_s1", "2")], "s1", **side),
+    asst("msg_s2", call("toolu_s2", "Agent", description="Nested", prompt="Check"), out=6, **side),
+    asst("msg_s3", text("2 files"), out=3, stop="end_turn", **side),
+])
+(sub / "agent-a1.meta.json").write_text(json.dumps(
+    {"agentType": "general-purpose", "description": "Count files", "toolUseId": "toolu_agent", "spawnDepth": 1}))
+
+# a nested agent: spawned by agent a1, stored under workflows/
+N[0] = 200
+side = dict(isSidechain=True, agentId="a3")
+write(sub / "workflows" / "w1" / "agent-a3.jsonl",
+      [user("Check", "n1", **side), asst("msg_n1", text("checked"), out=2, stop="end_turn", **side)])
+(sub / "workflows" / "w1" / "agent-a3.meta.json").write_text(json.dumps(
+    {"agentType": "general-purpose", "description": "Nested check", "toolUseId": "toolu_s2", "spawnDepth": 2}))
+(sub / "workflows" / "w1" / "journal.jsonl").write_text('{"type":"started"}\n')
