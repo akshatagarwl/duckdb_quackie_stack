@@ -1,0 +1,154 @@
+# name: test/sql/blocks.test
+# description: acceptance 2 3 4 10: duck_blocks validity, round trip, document roots, prototype defects
+# group: [chatlog]
+
+require chatlog
+
+require json
+
+# the folder that holds markdown and duck_block_utils; `make test-require` sets it
+require-env CHATLOG_DEPS
+
+statement ok
+SET VARIABLE p = 'test/data/claude/proj/**/*.jsonl';
+
+statement ok
+LOAD '${CHATLOG_DEPS}/markdown.duckdb_extension';
+
+statement ok
+LOAD '${CHATLOG_DEPS}/duck_block_utils.duckdb_extension';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_session_events(getvariable('p'));
+
+statement ok
+CREATE TABLE b AS SELECT * FROM read_session(getvariable('p'));
+
+# acceptance 2: every document passes duck_blocks_validate
+query II
+SELECT count(*), count(*) FILTER (r.valid) FROM (SELECT filename, duck_blocks_validate(list({'kind': kind, 'element_type': element_type, 'content': content, 'level': level, 'encoding': encoding, 'attributes': attributes, 'element_order': element_order} ORDER BY element_order)) AS r FROM b GROUP BY filename);
+----
+3	3
+
+# element_order is dense, one document root per file
+query IIII
+SELECT bool_and(mn = 0), bool_and(mx = n - 1), bool_and(nd = n), bool_and(roots = 1) FROM (SELECT filename, min(element_order) mn, max(element_order) mx, count(*) n, count(DISTINCT element_order) nd, count(*) FILTER (element_type = 'document' AND level = 0) roots FROM b GROUP BY filename);
+----
+true	true	true	true
+
+# level is tree depth only: it never rises by more than one (prototype defect: a level gap before the first turn)
+query I
+SELECT count(*) FROM (SELECT level - lag(level) OVER (PARTITION BY filename ORDER BY element_order) AS step FROM b) WHERE step > 1;
+----
+0
+
+# every nested block has a container as its parent (a gap the step check alone misses)
+query I
+SELECT count(*) FROM b c WHERE c.level > 0 AND (SELECT arg_max(p.element_type, p.element_order) FROM b p WHERE p.filename = c.filename AND p.element_order < c.element_order AND p.level < c.level) NOT IN ('document', 'section', 'div', 'list', 'list_item', 'blockquote');
+----
+0
+
+# prototype defect: a tool result sits exactly one level under its call section
+query II
+WITH c AS (SELECT filename, attributes['call_id'] id, level, element_order o FROM b WHERE attributes['event'] = 'tool_call'),
+r AS (SELECT filename, attributes['call_id'] id, level, element_order o FROM b WHERE attributes['event'] = 'tool_result'),
+n AS (SELECT r.level - c.level d, r.id FROM r JOIN c USING (filename, id) WHERE r.id <> 'toolu_3')
+SELECT count(*), count(*) FILTER (d <> 1) FROM n;
+----
+5	0
+
+# a result in a later run than its call goes in a late-result section
+query I
+SELECT count(*) FROM b WHERE attributes['role'] = 'tool_result_late';
+----
+1
+
+# prototype defect: the speaker comes from the sender, not from the record type
+query TI
+SELECT attributes['speaker'], attributes['source_seq']::INT AS l FROM b WHERE element_type = 'blockquote' AND contains(filename, '55555555.jsonl') ORDER BY l;
+----
+user	5
+peer	15
+harness	18
+NULL	22
+user	24
+
+# acceptance 5 in blocks: two turn sections, two runs inside turn 1
+query TI
+SELECT attributes['role'] AS role, count(*) FROM b WHERE element_type = 'section' AND attributes['role'] IN ('turn', 'run', 'response') AND contains(filename, '55555555.jsonl') GROUP BY role ORDER BY role;
+----
+response	2
+run	2
+turn	2
+
+# a compaction opens a new page
+query I
+SELECT count(*) FROM b WHERE element_type = 'page_break' AND attributes['trigger'] = 'compaction';
+----
+1
+
+# acceptance 4: the sub-agent document root names its parent session and call
+query TT
+SELECT right(attributes['parent_session_id'], 8), attributes['parent_call_id'] FROM b WHERE element_type = 'document' ORDER BY filename;
+----
+NULL	NULL
+55555555	toolu_agent
+agent-a1	toolu_s2
+
+# acceptance 3: events -> blocks -> events
+statement ok
+CREATE TABLE back AS
+WITH m AS (
+  SELECT *,
+    first_value(attributes['session_id']) OVER w AS sid,
+    last_value(CASE WHEN attributes['role'] = 'turn' THEN attributes['turn'] END IGNORE NULLS) OVER w AS turn_,
+    last_value(CASE WHEN attributes['role'] IN ('turn', 'response') THEN '0' WHEN attributes['role'] = 'run' THEN attributes['run'] END IGNORE NULLS) OVER w AS run_
+  FROM b WINDOW w AS (PARTITION BY filename ORDER BY element_order ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
+SELECT sid AS session_id, 'claude-code' AS runtime, attributes['seq']::BIGINT AS seq,
+  sid || ':' || attributes['seq'] || '#' || attributes['source_part'] AS doc_id, attributes['source_id'] AS source_id,
+  attributes['source_seq']::BIGINT AS source_seq, attributes['source_part']::BIGINT AS source_part,
+  attributes['source_offset']::BIGINT AS source_offset, attributes['parent_source_id'] AS parent_source_id, attributes['ts'] AS ts,
+  turn_::BIGINT AS turn, run_::BIGINT AS run, attributes['trigger'] AS trigger, attributes['actor'] AS actor, attributes['event'] AS kind,
+  attributes['tool'] AS tool, attributes['call_id'] AS call_id, attributes['format'] AS format,
+  coalesce(attributes['source_text'], content) AS content, attributes['data'] AS data, attributes['model'] AS model,
+  attributes['tokens_input']::BIGINT AS tokens_input, attributes['tokens_output']::BIGINT AS tokens_output,
+  attributes['tokens_cache_read']::BIGINT AS tokens_cache_read, attributes['tokens_cache_write']::BIGINT AS tokens_cache_write,
+  attributes['cof_doc_id'] AS cof_doc_id, filename
+FROM m WHERE attributes['event'] IS NOT NULL;
+
+query I
+SELECT count(*) FROM e;
+----
+29
+
+query I
+SELECT count(*) FROM back;
+----
+29
+
+query I
+SELECT count(*) FROM (SELECT * FROM e EXCEPT ALL SELECT * FROM back);
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT * FROM back EXCEPT ALL SELECT * FROM e);
+----
+0
+
+# parsing keeps block level only; 'never' leaves each message as its raw text
+query II
+SELECT count(*) FILTER (element_type = 'table') > 0, count(*) FILTER (kind <> 'block') FROM b;
+----
+true	0
+
+query I
+SELECT count(*) FROM read_session(getvariable('p'), parse_messages := ['never']) WHERE element_type = 'table' OR attributes['source_text'] IS NOT NULL AND attributes['event'] = 'message';
+----
+0
+
+# filename := false drops the column
+query I
+SELECT count(*) FROM (DESCRIBE SELECT * FROM read_session(getvariable('p'), filename := false));
+----
+7

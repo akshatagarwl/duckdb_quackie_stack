@@ -1,0 +1,54 @@
+# name: test/sql/subagents.test
+# description: acceptance 4: sub-agent documents and their link to the parent call
+# group: [chatlog]
+
+require chatlog
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/claude/proj/**/*.jsonl';
+
+query TTTT
+SELECT right(session_id, 8), right(parent_session_id, 8), parent_call_id, title FROM list_sessions(getvariable('p')) ORDER BY ALL;
+----
+55555555	NULL	NULL	Fixture session
+agent-a1	55555555	toolu_agent	Count files
+agent-a3	agent-a1	toolu_s2	Nested check
+
+# parent_call_id is the id of the parent's Agent call
+query II
+SELECT s.session_id IS NOT NULL, count(*) FROM list_sessions(getvariable('p')) s JOIN read_session_events(getvariable('p')) c ON c.session_id = s.parent_session_id AND c.call_id = s.parent_call_id AND c.kind = 'tool_call' AND c.tool = 'Agent' GROUP BY ALL;
+----
+true	2
+
+# the shape of tool-call-search.sql: calls whose input matches, in a time window, sub-agent calls flagged
+query TIII
+SELECT tool, count(*), count(*) FILTER (contains(filename, '/subagents/')), count(*) FILTER (json_extract_string(data, '$.input.command') LIKE '%ls%') FROM read_session_events(getvariable('p')) WHERE kind = 'tool_call' AND ts::TIMESTAMP BETWEEN TIMESTAMP '2026-01-01' AND TIMESTAMP '2026-01-02' GROUP BY tool ORDER BY tool;
+----
+Agent	2	1	0
+Bash	3	1	2
+Read	1	0	0
+
+query I
+SELECT count(DISTINCT filename) FROM read_session_events(getvariable('p'), subagents := false);
+----
+1
+
+query I
+SELECT count(*) FROM list_sessions(getvariable('p'), subagents := false);
+----
+1
+
+# a single literal file with no meta file beside it reads without error
+query I
+SELECT count(*) FROM list_sessions('test/data/claude/proj/11111111-2222-3333-4444-555555555555.jsonl') WHERE parent_session_id IS NULL;
+----
+1
+
+# a glob of sub-agent files alone still links to the parent call; the journal is not a document
+query TT
+SELECT right(session_id, 8), parent_call_id FROM list_sessions('test/data/claude/proj/*/subagents/**/*.jsonl') ORDER BY ALL;
+----
+agent-a1	toolu_agent
+agent-a3	toolu_s2

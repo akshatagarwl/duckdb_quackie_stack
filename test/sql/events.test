@@ -1,0 +1,126 @@
+# name: test/sql/events.test
+# description: acceptance 5 6 8 9: turns and runs, ledger, cof doc_id, usage
+# group: [chatlog]
+
+require chatlog
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/claude/proj/**/*.jsonl';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_session_events(getvariable('p'));
+
+statement ok
+CREATE TABLE par AS SELECT * FROM e WHERE session_id = '11111111-2222-3333-4444-555555555555';
+
+# acceptance 5: peer and notification inputs open runs, not turns; queued human input is a turn
+query ITIIT
+SELECT source_seq, trigger, turn, run, actor FROM par WHERE trigger IS NOT NULL ORDER BY seq;
+----
+5	turn	1	0	user
+15	run	1	1	peer
+18	run	1	2	harness
+24	turn	2	0	user
+
+# a compaction summary opens nothing and is not labelled as the user
+query TTII
+SELECT kind, actor, turn, run FROM par WHERE source_seq = 22;
+----
+compaction	harness	1	2
+
+# a sub-agent has no human turn: its prompt opens a run from a peer
+query TTITI
+SELECT DISTINCT right(session_id, 8), trigger, turn, actor, run FROM e WHERE trigger IS NOT NULL AND contains(session_id, 'agent-') ORDER BY ALL;
+----
+agent-a1	run	NULL	peer	1
+agent-a3	run	NULL	peer	1
+
+# acceptance 8: cof_doc_id is cof's <sid>:<byte offset of the line>[#tu<i>|#tr<i>]
+# (offsets computed from the fixture bytes outside the reader; line 5 holds a multi-byte character)
+query IIT
+SELECT source_seq, source_part, replace(cof_doc_id, '11111111-2222-3333-4444-555555555555', 'S') FROM par WHERE cof_doc_id IS NOT NULL ORDER BY seq;
+----
+5	0	S:758
+7	0	S:1535
+8	0	S:2031#tu0
+9	0	S:2541#tu0
+10	0	S:3036#tr0
+10	1	S:3036#tr0
+11	0	S:3453#tr0
+12	0	S:3781#tu0
+13	0	S:4345#tr0
+14	0	S:4708
+15	0	S:5158
+16	0	S:5545
+17	0	S:5985#tu0
+19	0	S:6835#tr0
+20	0	S:7162
+22	0	S:7804
+25	0	S:8578
+
+# cof indexes no sub-agent record, no thinking and no injected-only notification
+query I
+SELECT count(*) FROM e WHERE cof_doc_id IS NOT NULL AND (contains(session_id, 'agent-') OR kind = 'thinking' OR source_seq = 18 AND session_id = '11111111-2222-3333-4444-555555555555');
+----
+0
+
+# doc_id is session_id:seq#source_part and is unique
+query II
+SELECT count(*) FILTER (doc_id <> session_id || ':' || seq || '#' || source_part), count(*) - count(DISTINCT doc_id) FROM e;
+----
+0	0
+
+# acceptance 9: model and tokens come from the last record of each message id, on one row per message
+query ITTIIII
+SELECT source_seq, kind, model, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write FROM par WHERE model IS NOT NULL ORDER BY seq;
+----
+6	thinking	model-x	12	21	100	50
+12	tool_call	model-x	13	30	100	50
+14	message	model-x	10	4	100	50
+16	message	model-x	10	8	100	50
+20	message	model-x	10	2	100	50
+25	message	model-x	10	2	100	50
+
+query II
+SELECT count(model), sum(tokens_output) FROM e WHERE contains(session_id, 'agent-');
+----
+4	17
+
+# parallel calls with results in reverse order, and an image result kept
+query ITT
+SELECT source_seq, call_id, format FROM par WHERE kind = 'tool_result' AND source_seq IN (10, 11) ORDER BY seq;
+----
+10	toolu_2	text
+10	toolu_2	json
+11	toolu_1	text
+
+# acceptance 6: unknown record types are counted and not emitted
+query TII
+SELECT right(session_id, 8), unknown_records, invalid_records FROM list_sessions(getvariable('p')) ORDER BY ALL;
+----
+55555555	2	1
+agent-a1	0	0
+agent-a3	0	0
+
+query TT
+SELECT record_type, record_subtype FROM chatlog_records(getvariable('p')) WHERE disposition = 'unknown' ORDER BY ALL;
+----
+attachment	brand_new_attachment
+mystery-record	NULL
+
+query I
+SELECT count(*) FROM e JOIN chatlog_records(getvariable('p')) r ON r.filename = e.filename AND r.source_seq = e.source_seq WHERE r.disposition <> 'emitted';
+----
+0
+
+query TTTTT
+SELECT title, runtime, cwd, git_branch, started_at < ended_at FROM list_sessions(getvariable('p')) WHERE session_id = '11111111-2222-3333-4444-555555555555';
+----
+Fixture session	claude-code	/work/proj	main	true
+
+statement error
+SELECT * FROM read_session_events(getvariable('p'), runtime := 'pi');
+----
+unsupported runtime pi

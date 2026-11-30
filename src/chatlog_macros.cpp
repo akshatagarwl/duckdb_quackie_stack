@@ -6,7 +6,7 @@
 // The reader is SQL. Each macro is one SELECT:
 //
 //   chatlog_lines        one row per log line, with the byte offset of the line
-//   read_session_records the same lines with a disposition (the ledger)
+//   chatlog_records      internal: the same lines with a disposition (the ledger)
 //   read_session_events  the event table: one row per message part
 //   list_sessions        one row per document (a session or a sub-agent)
 //   read_session         duck_blocks, built from events (and list_sessions)
@@ -261,7 +261,7 @@ ORDER BY f.fn, f.seq
 
 static const char *SESSIONS_SQL = R"SQL(
 WITH rl AS MATERIALIZED (
-    SELECT * FROM read_session_records(src, subagents := subagents)
+    SELECT * FROM chatlog_records(src, subagents := subagents)
 ), r AS (
     SELECT rl.filename AS fn, rl.session_id AS sid, rl.source_seq, rl.disposition, rl.record_type,
            CASE WHEN rl.disposition <> 'invalid' THEN rl.record::JSON END AS j
@@ -503,7 +503,7 @@ ORDER BY ALL
 
 static const DefaultTableMacro CHATLOG_MACROS[] = {
     {DEFAULT_SCHEMA, "chatlog_lines", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, LINES_SQL},
-    {DEFAULT_SCHEMA, "read_session_records", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, RECORDS_SQL},
+    {DEFAULT_SCHEMA, "chatlog_records", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, RECORDS_SQL},
     {DEFAULT_SCHEMA,
      "read_session_events",
      {"src", nullptr},

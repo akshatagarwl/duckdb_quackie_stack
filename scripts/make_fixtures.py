@@ -11,7 +11,7 @@ N = [0]
 def rec(type_, **kw):
     N[0] += 1
     out = {"type": type_, "uuid": f"u{N[0]:03d}", "parentUuid": f"u{N[0]-1:03d}",
-           "timestamp": f"2026-01-01T00:00:{N[0]:02d}.000Z", "sessionId": SID, "isSidechain": False}
+           "timestamp": f"2026-01-01T00:{N[0] // 60:02d}:{N[0] % 60:02d}.000Z", "sessionId": SID, "isSidechain": False}
     out.update(kw)
     return out
 
