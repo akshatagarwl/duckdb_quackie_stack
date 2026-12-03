@@ -362,7 +362,8 @@ WITH e AS MATERIALIZED (
              {'k': 'model', 'v': model}, {'k': 'tokens_input', 'v': tokens_input::VARCHAR},
              {'k': 'tokens_output', 'v': tokens_output::VARCHAR}, {'k': 'tokens_cache_read', 'v': tokens_cache_read::VARCHAR},
              {'k': 'tokens_cache_write', 'v': tokens_cache_write::VARCHAR}, {'k': 'cof_doc_id', 'v': cof_doc_id},
-             {'k': 'role', 'v': CASE WHEN kind IN ('tool_call', 'tool_result', 'thinking', 'compaction', 'error', 'system_prompt') THEN kind
+             {'k': 'role', 'v': CASE WHEN kind IN ('tool_call', 'tool_result', 'thinking', 'compaction', 'system_prompt') THEN kind
+                                     WHEN kind = 'error' THEN 'harness_error'
                                      WHEN kind = 'skill_list' THEN 'skills' END},
              {'k': 'speaker', 'v': CASE WHEN kind = 'message' AND actor <> 'agent' THEN actor END},
              {'k': 'source_text', 'v': CASE WHEN parsed OR kind = 'skill_list' THEN content END}
@@ -480,8 +481,8 @@ WITH e AS MATERIALIZED (
     -- the response of a turn, and runs inside a turn or before the first turn
     SELECT fn, CASE WHEN turn IS NULL THEN [3, run] WHEN run = 0 THEN [4, turn, 2] ELSE [4, turn, 3, run] END,
            'section', NULL, CASE WHEN turn IS NULL THEN 1 ELSE 2 END, 'text',
-           CASE WHEN run = 0 THEN MAP {'role': 'response', 'id': 't' || turn || '-r', 'derived': 'true'}
-                ELSE MAP {'role': 'run', 'id': 't' || coalesce(turn, 0) || '-run' || run, 'run': run::VARCHAR, 'derived': 'true'} END
+           CASE WHEN run = 0 THEN MAP {'role': 'model_response', 'id': 't' || turn || '-r', 'derived': 'true'}
+                ELSE MAP {'role': 'injected_run', 'id': 't' || coalesce(turn, 0) || '-run' || run, 'run': run::VARCHAR, 'derived': 'true'} END
     FROM segs
     UNION ALL
     SELECT fn, CASE WHEN turn IS NULL THEN [3, run, 0] ELSE [4, turn, 3, run, 0] END,

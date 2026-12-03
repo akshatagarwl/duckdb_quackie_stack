@@ -75,10 +75,10 @@ user	24
 
 # acceptance 5 in blocks: two turn sections, two runs inside turn 1
 query TI
-SELECT attributes['role'] AS role, count(*) FROM b WHERE element_type = 'section' AND attributes['role'] IN ('turn', 'run', 'response') AND contains(filename, '55555555.jsonl') GROUP BY role ORDER BY role;
+SELECT attributes['role'] AS role, count(*) FROM b WHERE element_type = 'section' AND attributes['role'] IN ('turn', 'injected_run', 'model_response') AND contains(filename, '55555555.jsonl') GROUP BY role ORDER BY role;
 ----
-response	2
-run	2
+injected_run	2
+model_response	2
 turn	2
 
 # a compaction opens a new page
@@ -102,7 +102,7 @@ WITH m AS (
   SELECT *,
     first_value(attributes['session_id']) OVER w AS sid,
     last_value(CASE WHEN attributes['role'] = 'turn' THEN attributes['turn'] END IGNORE NULLS) OVER w AS turn_,
-    last_value(CASE WHEN attributes['role'] IN ('turn', 'response') THEN '0' WHEN attributes['role'] = 'run' THEN attributes['run'] END IGNORE NULLS) OVER w AS run_
+    last_value(CASE WHEN attributes['role'] IN ('turn', 'model_response') THEN '0' WHEN attributes['role'] = 'injected_run' THEN attributes['run'] END IGNORE NULLS) OVER w AS run_
   FROM b WINDOW w AS (PARTITION BY filename ORDER BY element_order ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))
 SELECT sid AS session_id, 'claude-code' AS runtime, attributes['seq']::BIGINT AS seq,
   sid || ':' || attributes['seq'] || '#' || attributes['source_part'] AS doc_id, attributes['source_id'] AS source_id,
