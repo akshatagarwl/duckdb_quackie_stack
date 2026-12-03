@@ -1,15 +1,15 @@
 # name: test/sql/load.test
 # description: the extension loads, and json is available to its macros
-# group: [chatlog]
+# group: [quackie_stack]
 
-require chatlog
+require quackie_stack
 
 require json
 
 query I
-SELECT extension_name FROM duckdb_extensions() WHERE extension_name = 'chatlog' AND loaded;
+SELECT extension_name FROM duckdb_extensions() WHERE extension_name = 'quackie_stack' AND loaded;
 ----
-chatlog
+quackie_stack
 
 query I
 SELECT json_extract_string('{"a":"b"}', '$.a');

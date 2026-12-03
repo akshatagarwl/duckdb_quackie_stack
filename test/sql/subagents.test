@@ -1,8 +1,8 @@
 # name: test/sql/subagents.test
 # description: acceptance 4: sub-agent documents and their link to the parent call
-# group: [chatlog]
+# group: [quackie_stack]
 
-require chatlog
+require quackie_stack
 
 require json
 
