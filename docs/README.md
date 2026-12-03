@@ -76,6 +76,10 @@ Columns: `session_id, runtime, seq, doc_id, source_id, source_seq, source_part, 
 parent_source_id, ts, turn, run, trigger, actor, kind, tool, call_id, format, content, data, model,
 tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, cof_doc_id, filename`.
 
+`cof_doc_id` is a stable id per event, the key an external search index uses: the session id, a
+colon and the byte offset of the source line (`<session id>:758`), plus `#tu<i>` for a tool call or
+`#tr<i>` for a tool result. It is NULL for an event with no text to index, such as a thinking part.
+
 Parameters: `runtime := 'auto'`. Only `'auto'` and `'claude-code'` are valid in version 1.
 
 ### read_session
