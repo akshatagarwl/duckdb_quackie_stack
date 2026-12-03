@@ -1,5 +1,6 @@
 #include "chatlog_macros.hpp"
 
+#include "duckdb/catalog/default/default_functions.hpp"
 #include "duckdb/catalog/default/default_table_functions.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 
@@ -17,8 +18,10 @@
 //
 //   quackie_stack_ev_claude_code   Claude Code records to event rows
 //   quackie_stack_ev_pi            pi records to event rows
+//   quackie_stack_lines            the lines, with is_pi and rt (the runtime) per file
+//   quackie_stack_cc_disposition   (scalar) the Claude Code disposition of one record
 //
-// The runtime of a file is detected per file (read_session_ledger): pi when line 1 is a
+// The runtime of a file is detected per file (quackie_stack_lines): pi when line 1 is a
 // {"type": "session"} header; agy when a record has step_index and source (not read yet);
 // claude-code when a record has type, uuid and message, or when every record is one the
 // Claude Code ledger names.
@@ -30,7 +33,41 @@
 namespace duckdb {
 
 // clang-format off
-static const char *LINES_SQL = R"SQL(
+
+// The Claude Code disposition of one record, from its type, its subtype and the record (a JSON
+// object). read_session_ledger uses it per line; runtime detection uses it per file.
+static const char *CC_DISPOSITION_SQL = R"SQL((rtype, subtype, j) AS
+CASE
+  WHEN rtype IN ('user', 'assistant') THEN 'emitted'
+  WHEN rtype = 'attachment' THEN
+    CASE WHEN subtype IN ('queued_command', 'prompt_snapshot', 'skill_listing',
+                          'hook_blocking_error', 'hook_non_blocking_error') THEN 'emitted'
+         -- a cancelled hook is an error only when it timed out
+         WHEN subtype = 'hook_cancelled' THEN
+           CASE WHEN j ->> '$.attachment.timedOut' = 'true' THEN 'emitted' ELSE 'ignored' END
+         WHEN subtype IN (
+           'advisor_tool', 'agent_listing_delta', 'auto_mode', 'command_permissions', 'compact_file_reference',
+           'credential_org', 'critical_system_reminder', 'date', 'deferred_tools_delta', 'deferred_tools_record',
+           'edited_text_file', 'environment', 'file', 'hook_additional_context', 'hook_success', 'instructions',
+           'invoked_skills', 'mcp_instructions_delta', 'model', 'remote_session_change', 'session_context',
+           'silent_turn_reminder', 'total_tokens_reminder') THEN 'ignored'
+         ELSE 'unknown' END
+  WHEN rtype = 'system' AND subtype IN ('model_refusal_fallback', 'model_refusal_no_fallback') THEN 'emitted'
+  WHEN rtype IN (
+      'agent-name', 'ai-title', 'api-request', 'api-request-blob', 'api-request-shape', 'artifact-autoreact-ledger',
+      'artifact-comment-monitor', 'atis-latch', 'bridge-session', 'continued-in', 'cost-state', 'custom-title',
+      'data-flow-incomplete', 'data-flow-records', 'derived-from', 'failed', 'file-history-delta',
+      'file-history-snapshot', 'fork-context-ref', 'frame-link', 'history-suppression', 'isolation-latch',
+      'last-prompt', 'launched', 'mode', 'permission-mode', 'pr-link', 'progress', 'queue-operation', 'result',
+      'session-owner', 'started', 'summary', 'system', 'tools-used') THEN 'ignored'
+  ELSE 'unknown'
+END
+)SQL";
+
+// The lines, with two per-file columns: is_pi and rt (the runtime). Both are computed once per
+// file, from the list of its lines, before the unnest: a window over the lines (PARTITION BY the
+// file) would hold every line in memory.
+static const char *INTERNAL_LINES_SQL = R"SQL(
 WITH files AS (
     SELECT t.filename AS fn, t.content AS body
     FROM read_text(src) t
@@ -38,11 +75,42 @@ WITH files AS (
        OR (subagents AND (all_files OR starts_with(parse_filename(t.filename), 'agent-')))
 ), split AS (
     SELECT fn, string_split(body, chr(10)) AS ls FROM files
+), headed AS (
+    -- a pi file: line 1 is the session header. Its id is the session id; the stem is <ts>_<id>
+    SELECT fn, ls, CASE WHEN json_valid(ls[1]) THEN ls[1]::JSON END AS j1 FROM split
+), shaped AS (
+    SELECT fn, ls,
+           CASE WHEN j1 ->> '$.type' = 'session'
+                THEN coalesce(j1 ->> '$.id', regexp_extract(parse_filename(fn, true), '[^_]*$')) END AS pi_id,
+           -- per line: has step_index, source, type, uuid, message (one parse); NULL when not JSON
+           CASE WHEN coalesce(j1 ->> '$.type', '') <> 'session'
+                THEN list_transform(ls, lambda x: CASE WHEN json_valid(x)
+                                                        THEN json_exists(x, ['$.step_index', '$.source', '$.type', '$.uuid', '$.message']) END)
+           END AS ks
+    FROM headed
+), detected AS (
+    -- pi when line 1 is a session header; agy when a record has step_index and source; claude-code
+    -- when a record has type, uuid and message, or when no record is unknown to the Claude Code ledger
+    SELECT fn, ls, pi_id,
+           CASE WHEN pi_id IS NOT NULL THEN 'pi'
+                WHEN coalesce(list_bool_or(list_transform(ks, lambda k: k[1] AND k[2])), false) THEN 'agy'
+                WHEN coalesce(list_bool_or(list_transform(ks, lambda k: k[3] AND k[4] AND k[5])), false) THEN 'claude-code'
+                -- its own branch: CASE reads the dispositions only for a file no branch above matched
+                WHEN NOT coalesce(list_bool_or(list_transform(ls, lambda x:
+                           CASE WHEN json_valid(x) AND json_type(x) = 'OBJECT'
+                                THEN quackie_stack_cc_disposition(x::JSON ->> '$.type',
+                                       CASE x::JSON ->> '$.type' WHEN 'attachment' THEN x::JSON ->> '$.attachment.type'
+                                                                 WHEN 'system' THEN x::JSON ->> '$.subtype' END,
+                                       x::JSON) = 'unknown' END)), false)
+                  THEN 'claude-code'
+           END AS rt
+    FROM shaped
 ), numbered AS (
-    SELECT fn, unnest(ls) AS line_text, generate_subscripts(ls, 1) AS source_seq, len(ls) AS nl FROM split
+    SELECT fn, unnest(ls) AS line_text, generate_subscripts(ls, 1) AS source_seq, len(ls) AS nl, pi_id, rt
+    FROM detected
 ), offsets AS (
     -- source_offset is the byte offset of the line: cof's seq
-    SELECT fn, source_seq, line_text, nl,
+    SELECT fn, source_seq, line_text, nl, pi_id, rt,
            (sum(strlen(line_text) + 1) OVER (PARTITION BY fn ORDER BY source_seq) - strlen(line_text) - 1)::BIGINT AS source_offset
     FROM numbered
 ), parsed AS (
@@ -53,11 +121,7 @@ WITH files AS (
                ELSE trim(line_text, E' \t\r') <> '' END
 ), named AS (
     SELECT *, contains(fn, '/subagents/') AS is_sub,
-           regexp_extract(fn, '([^/]+)/subagents/', 1) AS root_id,
-           -- a pi file: line 1 is the session header. Its id is the session id; the stem is <ts>_<id>
-           max(CASE WHEN source_seq = 1 AND jj ->> '$.type' = 'session'
-                    THEN coalesce(jj ->> '$.id', regexp_extract(parse_filename(fn, true), '[^_]*$')) END)
-               OVER (PARTITION BY fn) AS pi_id
+           regexp_extract(fn, '([^/]+)/subagents/', 1) AS root_id
     FROM parsed
 )
 SELECT fn AS filename,
@@ -66,15 +130,18 @@ SELECT fn AS filename,
        source_seq::BIGINT AS source_seq, source_offset, line_text,
        CASE WHEN json_type(jj) = 'OBJECT' THEN jj END AS j,
        -- only the last piece of a file lacks its \n: a line has its \n when another piece follows it
-       source_seq < nl AS has_newline
+       source_seq < nl AS has_newline,
+       pi_id IS NOT NULL AS is_pi, rt
 FROM named
 )SQL";
 
+static const char *LINES_SQL = R"SQL(
+SELECT l.filename, l.session_id, l.source_seq, l.source_offset, l.line_text, l.j, l.has_newline
+FROM quackie_stack_lines(src, subagents := subagents, keep_blank := keep_blank, all_files := all_files) l
+)SQL";
+
 static const char *RECORDS_SQL = R"SQL(
-WITH pl AS (
-    SELECT l.*, coalesce(bool_or(l.source_seq = 1 AND l.j ->> '$.type' = 'session') OVER (PARTITION BY l.filename), false) AS is_pi
-    FROM read_session_lines(src, subagents := subagents, keep_blank := keep_blank, all_files := all_files) l
-), typed AS (
+WITH typed AS (
     SELECT l.*, l.j ->> '$.type' AS record_type,
            CASE WHEN l.is_pi THEN
                   CASE l.j ->> '$.type' WHEN 'message' THEN l.j ->> '$.message.role' WHEN 'usage' THEN l.j ->> '$.kind'
@@ -83,7 +150,7 @@ WITH pl AS (
                 ELSE
            CASE l.j ->> '$.type' WHEN 'attachment' THEN l.j ->> '$.attachment.type'
                                  WHEN 'system' THEN l.j ->> '$.subtype' END END AS record_subtype
-    FROM pl l
+    FROM quackie_stack_lines(src, subagents := subagents, keep_blank := keep_blank, all_files := all_files) l
 ), disposed AS (
 SELECT t.*,
        CASE
@@ -97,47 +164,15 @@ SELECT t.*,
                 WHEN t.record_type IN ('session', 'model_change', 'thinking_level_change', 'usage', 'custom', 'label',
                                        'session_info', 'context_edit') THEN 'ignored'
                 ELSE 'unknown' END
-         WHEN t.record_type IN ('user', 'assistant') THEN 'emitted'
-         WHEN t.record_type = 'attachment' THEN
-           CASE WHEN t.record_subtype IN ('queued_command', 'prompt_snapshot', 'skill_listing',
-                                          'hook_blocking_error', 'hook_non_blocking_error') THEN 'emitted'
-                -- a cancelled hook is an error only when it timed out
-                WHEN t.record_subtype = 'hook_cancelled' THEN
-                  CASE WHEN t.j ->> '$.attachment.timedOut' = 'true' THEN 'emitted' ELSE 'ignored' END
-                WHEN t.record_subtype IN (
-                  'advisor_tool', 'agent_listing_delta', 'auto_mode', 'command_permissions', 'compact_file_reference',
-                  'credential_org', 'critical_system_reminder', 'date', 'deferred_tools_delta', 'deferred_tools_record',
-                  'edited_text_file', 'environment', 'file', 'hook_additional_context', 'hook_success', 'instructions',
-                  'invoked_skills', 'mcp_instructions_delta', 'model', 'remote_session_change', 'session_context',
-                  'silent_turn_reminder', 'total_tokens_reminder') THEN 'ignored'
-                ELSE 'unknown' END
-         WHEN t.record_type = 'system' AND t.record_subtype IN ('model_refusal_fallback', 'model_refusal_no_fallback')
-           THEN 'emitted'
-         WHEN t.record_type IN (
-             'agent-name', 'ai-title', 'api-request', 'api-request-blob', 'api-request-shape', 'artifact-autoreact-ledger',
-             'artifact-comment-monitor', 'atis-latch', 'bridge-session', 'continued-in', 'cost-state', 'custom-title',
-             'data-flow-incomplete', 'data-flow-records', 'derived-from', 'failed', 'file-history-delta',
-             'file-history-snapshot', 'fork-context-ref', 'frame-link', 'history-suppression', 'isolation-latch',
-             'last-prompt', 'launched', 'mode', 'permission-mode', 'pr-link', 'progress', 'queue-operation', 'result',
-             'session-owner', 'started', 'summary', 'system', 'tools-used') THEN 'ignored'
-         ELSE 'unknown'
+         ELSE quackie_stack_cc_disposition(t.record_type, t.record_subtype, t.j)
        END AS disposition
 FROM typed t
-), detected AS (
-    SELECT d.*,
-           CASE WHEN d.is_pi THEN 'pi'
-                WHEN bool_or(json_exists(d.j, '$.step_index') AND json_exists(d.j, '$.source')) OVER f THEN 'agy'
-                WHEN bool_or(json_exists(d.j, '$.type') AND json_exists(d.j, '$.uuid') AND json_exists(d.j, '$.message')) OVER f
-                  OR NOT bool_or(d.disposition = 'unknown') OVER f THEN 'claude-code'
-           END AS rt
-    FROM disposed d
-    WINDOW f AS (PARTITION BY d.filename)
 )
 SELECT t.session_id, t.rt AS runtime, t.source_seq, t.source_offset,
        CASE WHEN t.is_pi THEN t.j ->> '$.id' ELSE t.j ->> '$.uuid' END AS source_id,
        t.record_type, t.record_subtype, t.disposition,
        t.line_text AS record, t.filename, t.has_newline
-FROM detected t
+FROM disposed t
 )SQL";
 
 // every line of every file, verbatim: the records plus has_newline rebuild each file byte for byte
@@ -337,9 +372,8 @@ static const char *EV_PI_SQL = R"SQL(
 WITH ln AS MATERIALIZED (
     SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.source_offset, l.j AS raw,
            l.j ->> '$.type' AS rtype, l.j ->> '$.message.role' AS role
-    FROM read_session_lines(src, subagents := subagents) l
-    QUALIFY coalesce(bool_or(l.source_seq = 1 AND l.j ->> '$.type' = 'session') OVER (PARTITION BY l.filename), false)
-        AND l.j IS NOT NULL
+    FROM quackie_stack_lines(src, subagents := subagents) l
+    WHERE l.is_pi AND l.j IS NOT NULL
 ), base AS (
     SELECT *,
            json_object('uuid', raw ->> '$.id', 'parentUuid', raw ->> '$.parentId', 'timestamp', raw ->> '$.timestamp',
@@ -813,7 +847,16 @@ ORDER BY ALL
 )SQL";
 // clang-format on
 
+static const DefaultMacro CHATLOG_SCALAR_MACROS[] = {
+    {DEFAULT_SCHEMA, "quackie_stack_cc_disposition", CC_DISPOSITION_SQL},
+};
+
 static const DefaultTableMacro CHATLOG_MACROS[] = {
+    {DEFAULT_SCHEMA,
+     "quackie_stack_lines",
+     {"src", nullptr},
+     {{"subagents", "true"}, {"keep_blank", "false"}, {"all_files", "false"}, {nullptr, nullptr}},
+     INTERNAL_LINES_SQL},
     {DEFAULT_SCHEMA,
      "read_session_lines",
      {"src", nullptr},
@@ -853,6 +896,10 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
 };
 
 void RegisterChatlogMacros(ExtensionLoader &loader) {
+	for (auto &macro : CHATLOG_SCALAR_MACROS) {
+		auto info = DefaultFunctionGenerator::CreateInternalMacroInfo(macro);
+		loader.RegisterFunction(*info);
+	}
 	for (auto &macro : CHATLOG_MACROS) {
 		auto info = DefaultTableFunctionGenerator::CreateTableMacroInfo(macro);
 		loader.RegisterFunction(*info);

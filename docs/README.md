@@ -238,8 +238,10 @@ pi writes one file per session: `~/.pi/agent/sessions/--<path>--/<timestamp>_<se
 ### Internal macros
 
 `quackie_stack_ev_claude_code` and `quackie_stack_ev_pi` are internal. Each turns one runtime's
-records into event rows, before `read_session_events` numbers them. DuckDB has no private macros,
-so you can call them, but their columns can change in any version.
+records into event rows, before `read_session_events` numbers them. `quackie_stack_lines` gives
+the lines with the runtime of each file, and `quackie_stack_cc_disposition` gives the Claude Code
+disposition of one record. DuckDB has no private macros, so you can call them, but their columns
+can change in any version.
 
 ## Limits
 
