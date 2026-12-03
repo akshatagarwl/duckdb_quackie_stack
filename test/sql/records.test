@@ -1,6 +1,6 @@
 # name: test/sql/records.test
 # description: read_session_records gives every line of every file verbatim, so the files rebuild byte for byte
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 

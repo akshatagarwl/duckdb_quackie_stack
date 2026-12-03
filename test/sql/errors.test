@@ -1,6 +1,6 @@
 # name: test/sql/errors.test
 # description: harness errors: API errors, hook errors, timed-out hooks and model refusals are kind error
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 

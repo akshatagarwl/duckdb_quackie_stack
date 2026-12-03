@@ -1,6 +1,6 @@
 # name: test/sql/load.test
 # description: the extension loads, and json is available to its macros
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 

@@ -1,6 +1,6 @@
 # name: test/sql/events.test
 # description: acceptance 5 6 8 9: turns and runs, ledger, cof doc_id, usage
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 

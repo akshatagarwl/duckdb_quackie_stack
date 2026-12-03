@@ -1,6 +1,6 @@
 # name: test/sql/blocks.test
 # description: acceptance 2 3 4 10: duck_blocks validity, round trip, document roots, prototype defects
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 

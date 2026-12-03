@@ -1,6 +1,6 @@
 # name: test/sql/mutations.test
 # description: acceptance 10: one check per prototype defect; each fails when its defect is put back into src/chatlog_macros.cpp
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 

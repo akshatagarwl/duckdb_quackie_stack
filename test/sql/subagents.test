@@ -1,6 +1,6 @@
 # name: test/sql/subagents.test
 # description: acceptance 4: sub-agent documents and their link to the parent call
-# group: [quackie_stack]
+# group: [sql]
 
 require quackie_stack
 
