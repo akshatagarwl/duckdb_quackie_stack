@@ -1,185 +1,192 @@
-# DuckDB Extension Template
-This repository contains a template for creating a DuckDB extension. The main goal of this template is to allow users to easily develop, test and distribute their own DuckDB extension. The main branch of the template is always based on the latest stable DuckDB allowing you to try out your extension right away.
+# quackie_stack
 
-## Getting started
-First step to getting started is to create your own repo from this template by clicking `Use this template`. Then clone your new repository using 
-```sh
-git clone --recurse-submodules https://github.com/<you>/<your-new-extension-repo>.git
-```
-Note that `--recurse-submodules` will ensure DuckDB is pulled which is required to build the extension.
+quackie_stack is a DuckDB extension that reads agent session logs with SQL.
+Version 1 reads Claude Code logs only: one JSON object per line, in `.jsonl` files.
+Each function is a table macro that takes a path or a glob.
 
-## Building
-### Managing dependencies
-> [!IMPORTANT]  
-> The example extension uses VCPKG to build with a dependency for instructive purposes, so when skipping this step the build may not work without removing the dependency.
+The extension gives each log file four views:
 
-DuckDB extensions uses VCPKG for dependency management. Enabling VCPKG is very simple: follow the [installation instructions](https://vcpkg.io/en/getting-started) or just run the following:
-```shell
-cd <your-working-dir-not-the-plugin-repo>
-git clone https://github.com/Microsoft/vcpkg.git
-cd vcpkg && git checkout 84bab45d415d22042bd0b9081aea57f362da3f35
-sh ./scripts/bootstrap.sh -disableMetrics
-export VCPKG_TOOLCHAIN_PATH=`pwd`/scripts/buildsystems/vcpkg.cmake
-```
+- **events**: one row per message part, in order, with turns and tool calls.
+- **blocks**: the conversation as `duck_blocks`, for the markdown and duck_block_utils extensions.
+- **sessions**: one row per session or sub-agent.
+- **records**: every line of every file, verbatim, so you can rebuild each file byte for byte.
 
-> [!NOTE]
-> VCPKG is only required for extensions that want to rely on it for dependency management. If you want to develop an extension without dependencies, or want to do your own dependency management, just skip this step. 
+## Build and load
 
-### Updating Submodules
-DuckDB extensions use two submodules that are included in your forked extension repo when you use the `--recurse-submodules` flag. These modules are:
-
-| Name                  | Repository                                      | Description |
-|-----------------------|-------------------------------------------------|-------------|
-| duckdb                | https://github.com/duckdb/duckdb                | This repository contains core DuckDB code required for building extensions.            |
-| extension-ci-tools    | https://github.com/duckdb/extension-ci-tools    | This repository contains reusable components for building, testing and deploying DuckDB extensions.            |
-
-
-> [!IMPORTANT]  
-> It is recommended that you update your submodules at least once every other major LTS release to avoid CI/CD pipeline build errors caused by remaining pinned to a stale commit of these submodules.
-
-To update all submodules to the latest commit hash:
-```bash
-git submodule update --init --recursive
-```
-
-To update your submodules to a specific commit hash, for example to update duckdb to the hash `8e146474d7adb960c5a2941142fe4482cc7dfc08`:
-```bash
-cd duckdb 
-git fetch --all
-git checkout 8e146474d7adb960c5a2941142fe4482cc7dfc08   # or any tag/branch/commit hash
-cd ..
-git add duckdb
-git commit -m "Pin DuckDB submodule to cc7dfc08"
-git push HEAD:update-submodule-branch
-```
-
-### Build steps
-Now to build the extension, run:
-```sh
-make
-```
-The main binaries that will be built are:
-```sh
-./build/release/duckdb
-./build/release/test/unittest
-./build/release/extension/<extension_name>/<extension_name>.duckdb_extension
-```
-- `duckdb` is the binary for the duckdb shell with the extension code automatically loaded. 
-- `unittest` is the test runner of duckdb. Again, the extension is already linked into the binary.
-- `<extension_name>.duckdb_extension` is the loadable binary as it would be distributed.
-
-### Tips for speedy builds
-DuckDB extensions currently rely on DuckDB's build system to provide easy testing and distributing. This does however come at the downside of requiring the template to build DuckDB and its unittest binary every time you build your extension. To mitigate this, we highly recommend installing [ccache](https://ccache.dev/) and [ninja](https://ninja-build.org/). This will ensure you only need to build core DuckDB once and allows for rapid rebuilds.
-
-To build using ninja and ccache ensure both are installed and run:
+The extension is not yet in a DuckDB repository. Build it from source against DuckDB v2.0.1:
 
 ```sh
-GEN=ninja make
+git clone --recurse-submodules <this repository>
+make release
+./build/release/duckdb -unsigned
 ```
 
-## Running the extension
-To run the extension code, simply start the shell with `./build/release/duckdb`. This shell will have the extension pre-loaded.  
+Then load the built file:
 
-Now we can use the features from the extension directly in DuckDB. The template contains a single scalar function `waddle()` that takes a string arguments and returns a string:
-```
-D select waddle('Jane') as result;
-┌───────────────┐
-│    result     │
-│    varchar    │
-├───────────────┤
-│ Quack Jane 🐥 │
-└───────────────┘
+```sql
+LOAD 'build/release/extension/quackie_stack/quackie_stack.duckdb_extension';
 ```
 
-## Running the tests
-Different tests can be created for DuckDB extensions. The primary way of testing DuckDB extensions should be the SQL tests in `./test/sql`. These SQL tests can be run using:
+The functions use the `json` extension. `read_session` also needs two community extensions:
+
+```sql
+INSTALL markdown FROM community;
+LOAD markdown;
+INSTALL duck_block_utils FROM community;
+LOAD duck_block_utils;
+```
+
+The examples below use the synthetic logs in `test/data/claude/`.
+
+## Functions
+
+| Function | One row per | Needs |
+|---|---|---|
+| `read_session_events` | message part (an event) | json |
+| `read_session` | duck_block | json, markdown, duck_block_utils |
+| `read_session_list` | session or sub-agent | json |
+| `read_session_records` | line of a file, verbatim | json |
+| `read_session_lines` | line of a file, parsed | json |
+| `read_session_ledger` | line of a file, with its disposition | json |
+
+All functions take `subagents := true` (the default). This also reads the sub-agent logs under
+`<session>/subagents/`. A sub-agent's `session_id` is `<parent session>/<agent file name>`.
+
+### read_session_events
+
+One row per event: a user message, an agent message, a thinking part, a tool call, a tool result,
+a harness error, a system prompt or a skill list. `turn` and `run` group the events.
+`call_id` links a tool call to its result, and to a hook error on that call.
+
+```sql
+SELECT seq, actor, kind, tool, left(content, 30) AS content
+FROM read_session_events('test/data/claude/proj/*.jsonl')
+LIMIT 4;
+```
+
+```
+seq  actor   kind           tool  content
+1    system  system_prompt  NULL  You are a test agent.\nBe brief
+2    system  skill_list     NULL  - alpha: does a\n- beta: does b
+3    user    message        NULL  Please **list** files 🦆
+4    agent   thinking       NULL  I will look.
+```
+
+Columns: `session_id, runtime, seq, doc_id, source_id, source_seq, source_part, source_offset,
+parent_source_id, ts, turn, run, trigger, actor, kind, tool, call_id, format, content, data, model,
+tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, cof_doc_id, filename`.
+
+Parameters: `runtime := 'auto'`. Only `'auto'` and `'claude-code'` are valid in version 1.
+
+### read_session
+
+The conversation as `duck_blocks`: one document per log file, with turns and tool calls as sections.
+It needs the markdown and duck_block_utils extensions (see "Build and load").
+
+```sql
+SELECT filename, count(*) AS blocks
+FROM read_session('test/data/claude/proj/*.jsonl')
+GROUP BY filename;
+```
+
+Columns: `kind, element_type, content, level, encoding, attributes, element_order, filename`.
+
+Parameters:
+
+- `parse_messages := ['user', 'agent']`: parse the markdown of these actors' messages into blocks.
+  Use `['all']` for every actor.
+- `filename := true`: include the `filename` column.
+- `runtime := 'auto'`: as for `read_session_events`.
+
+### read_session_list
+
+One row per session or sub-agent, with its title, times and parent.
+
+```sql
+SELECT session_id, title, parent_session_id, agent_type
+FROM read_session_list('test/data/claude/proj/**/*.jsonl');
+```
+
+```
+session_id                                     title            parent_session_id                     agent_type
+11111111-2222-3333-4444-555555555555           Fixture session  NULL                                  NULL
+11111111-2222-3333-4444-555555555555/agent-a1  Count files      11111111-2222-3333-4444-555555555555  general-purpose
+11111111-2222-3333-4444-555555555555/agent-a3  Nested check     11111111-2222-3333-4444-555555555555/agent-a1  general-purpose
+```
+
+Columns: `session_id, runtime, title, parent_session_id, parent_call_id, agent_type, started_at,
+ended_at, cwd, git_branch, unknown_records, invalid_records, filename`.
+
+### read_session_records
+
+Every line of every file, verbatim, in file order. Blank lines and lines that are not JSON are kept.
+`has_newline` is false only for a last line that has no final `\n`.
+The records and their terminators rebuild each file:
+
+```sql
+SELECT filename,
+       md5(string_agg(record || CASE WHEN has_newline THEN chr(10) ELSE '' END, '' ORDER BY source_seq)) AS rebuilt
+FROM read_session_records('test/data/claude/records/**/*.jsonl')
+GROUP BY filename;
+```
+
+Columns: `filename, session_id, source_seq, source_offset, record, record_type, record_subtype,
+disposition, has_newline`.
+
+### read_session_lines
+
+One row per non-blank line, with its byte offset and its parsed JSON object (`j`).
+Use it to query fields that the other functions do not extract.
+
+```sql
+SELECT source_seq, source_offset, j ->> '$.type' AS type
+FROM read_session_lines('test/data/claude/errors/*.jsonl')
+LIMIT 3;
+```
+
+Columns: `filename, session_id, source_seq, source_offset, line_text, j, has_newline`.
+
+Parameters: `keep_blank := false` (also return blank lines), `all_files := false`
+(also read sub-agent files whose name does not start with `agent-`).
+
+### read_session_ledger
+
+The lines with a disposition: `emitted` (the line gives events), `ignored` (a known record that
+gives no event), `unknown` (a record type that version 1 does not know), `blank` or `invalid` (not
+a JSON object). Use it to find records that the reader skips.
+
+```sql
+SELECT record_type, record_subtype, count(*)
+FROM read_session_ledger('test/data/claude/proj/**/*.jsonl')
+WHERE disposition = 'unknown'
+GROUP BY ALL;
+```
+
+Columns: `session_id, runtime, source_seq, source_offset, source_id, record_type, record_subtype,
+disposition, record, filename, has_newline`.
+
+Parameters: as for `read_session_lines`.
+
+## Limits
+
+- **Claude Code only.** Version 1 reads Claude Code logs. Other runtimes give an error.
+- **Valid UTF-8 only.** All functions read files through `read_text`. One file that is not valid
+  UTF-8 (for example, a write cut inside a multi-byte character) makes the whole query fail:
+  `read_text: could not read content of file ... as valid UTF-8`.
+  Remove that file from the glob, or give a list of the other files.
+- **Memory.** `read_session_records` sorts all lines. Its peak memory grows with the total size of the files.
+
+## Tests
+
 ```sh
-make test
+make release
+make test-require
 ```
 
-## Getting started with your own extension
-After creating a repository from this template, the first step is to name your extension. To rename the extension, run:
-```sh
-# Note: This will rewrite this file!
-python3 ./scripts/bootstrap-template.py <extension_name_you_want>
-```
-Feel free to delete the script after this step.
+`make test-require` fails if a test file skips. The tests install markdown and duck_block_utils
+from the community repository, so they need network access.
+`scripts/make_fixtures.py` writes the synthetic logs in `test/data/claude/`.
 
-Now you're good to go! After a (re)build, you should now be able to use your duckdb extension:
-```
-./build/release/duckdb
-D select <extension_name_you_chose>('Jane') as result;
-┌─────────────────────────────────────┐
-│                result               │
-│               varchar               │
-├─────────────────────────────────────┤
-│ <extension_name_you_chose> Jane 🐥  │
-└─────────────────────────────────────┘
-```
+## License
 
-For inspiration/examples on how to extend DuckDB in a more meaningful way, check out the [test extensions](https://github.com/duckdb/duckdb/blob/main/test/extension),
-the [in-tree extensions](https://github.com/duckdb/duckdb/tree/main/extension), and the [out-of-tree extensions](https://github.com/duckdblabs).
-
-## Distributing your extension
-To distribute your extension binaries, there are a few options.
-
-### Community extensions
-The recommended way of distributing extensions is through the [community extensions repository](https://github.com/duckdb/community-extensions).
-This repository is designed specifically for extensions that are built using this extension template, meaning that as long as your extension can be
-built using the default CI in this template, submitting it to the community extensions is a very simple process. The process works similarly to popular
-package managers like homebrew and vcpkg, where a PR containing a descriptor file is submitted to the package manager repository. After the CI in the 
-community extensions repository completes, the extension can be installed and loaded in DuckDB with:
-```SQL
-INSTALL <my_extension> FROM community;
-LOAD <my_extension>
-```
-For more information, see the [community extensions documentation](https://duckdb.org/community_extensions/documentation).
-
-### Downloading artifacts from GitHub
-The default CI in this template will automatically upload the binaries for every push to the main branch as GitHub Actions artifacts. These
-can be downloaded manually and then loaded directly using:
-```SQL
-LOAD '/path/to/downloaded/extension.duckdb_extension';
-```
-Note that this will require starting DuckDB with the
-`allow_unsigned_extensions` option set to true. How to set this will depend on the client you're using. For the CLI it is done like:
-```shell
-duckdb -unsigned
-```
-
-### Uploading to a custom repository
-If for some reason distributing through community extensions is not an option, extensions can also be uploaded to a custom extension repository.
-This will give some more control over where and how the extensions are distributed, but comes with the downside of requiring the `allow_unsigned_extensions`
-option to be set. For examples of how to configure a manual GitHub Actions deploy pipeline, check out the extension deploy script in https://github.com/duckdb/extension-ci-tools.
-Some examples of extensions that use this CI/CD workflow check out [spatial](https://github.com/duckdblabs/duckdb_spatial) or [aws](https://github.com/duckdb/duckdb_aws).
-
-Extensions in custom repositories can be installed and loaded using:
-```SQL
-INSTALL <my_extension> FROM 'http://my-custom-repo'
-LOAD <my_extension>
-```
-
-### Versioning of your extension
-Extension binaries will only work for the specific DuckDB version they were built for. The version of DuckDB that is targeted 
-is set to the latest stable release for the main branch of the template so initially that is all you need. As new releases 
-of DuckDB are published however, the extension repository will need to be updated. The template comes with a workflow set-up
-that will automatically build the binaries for all DuckDB target architectures that are available in the corresponding DuckDB
-version. This workflow is found in `.github/workflows/MainDistributionPipeline.yml`. It is up to the extension developer to keep
-this up to date with DuckDB. Note also that its possible to distribute binaries for multiple DuckDB versions in this workflow 
-by simply duplicating the jobs.
-
-## Setting up CLion 
-
-### Opening project
-Configuring CLion with the extension template requires a little work. Firstly, make sure that the DuckDB submodule is available. 
-Then make sure to open `./duckdb/CMakeLists.txt` (so not the top level `CMakeLists.txt` file from this repo) as a project in CLion.
-Now to fix your project path go to `tools->CMake->Change Project Root`([docs](https://www.jetbrains.com/help/clion/change-project-root-directory.html)) to set the project root to the root dir of this repo.
-
-### Debugging
-To set up debugging in CLion, there are two simple steps required. Firstly, in `CLion -> Settings / Preferences -> Build, Execution, Deploy -> CMake` you will need to add the desired builds (e.g. Debug, Release, RelDebug, etc). There's different ways to configure this, but the easiest is to leave all empty, except the `build path`, which needs to be set to `../build/{build type}`, and CMake Options to which the following flag should be added, with the path to the extension CMakeList:
-
-```
--DDUCKDB_EXTENSION_CONFIGS=<path_to_the_exentension_CMakeLists.txt>
-```
-
-The second step is to configure the unittest runner as a run/debug configuration. To do this, go to `Run -> Edit Configurations` and click `+ -> Cmake Application`. The target and executable should be `unittest`. This will run all the DuckDB tests. To specify only running the extension specific tests, add `--test-dir ../../.. [sql]` to the `Program Arguments`. Note that it is recommended to use the `unittest` executable for testing/development within CLion. The actual DuckDB CLI currently does not reliably work as a run target in CLion.
+MIT. See `LICENSE`.
