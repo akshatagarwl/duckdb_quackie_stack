@@ -7,6 +7,7 @@
 //
 //   chatlog_lines        one row per log line, with the byte offset of the line
 //   chatlog_records      internal: the same lines with a disposition (the ledger)
+//   read_session_records every line of every file, verbatim, with its disposition and terminator
 //   read_session_events  the event table: one row per message part
 //   read_session_list    one row per document (a session or a sub-agent)
 //   read_session         duck_blocks, built from events (and read_session_list)
@@ -23,20 +24,22 @@ WITH files AS (
     SELECT t.filename AS fn, t.content AS body
     FROM read_text(src) t
     WHERE NOT contains(t.filename, '/subagents/')
-       OR (subagents AND starts_with(parse_filename(t.filename), 'agent-'))
+       OR (subagents AND (all_files OR starts_with(parse_filename(t.filename), 'agent-')))
 ), split AS (
     SELECT fn, string_split(body, chr(10)) AS ls FROM files
 ), numbered AS (
-    SELECT fn, unnest(ls) AS line_text, generate_subscripts(ls, 1) AS source_seq FROM split
+    SELECT fn, unnest(ls) AS line_text, generate_subscripts(ls, 1) AS source_seq, len(ls) AS nl FROM split
 ), offsets AS (
     -- source_offset is the byte offset of the line: cof's seq
-    SELECT fn, source_seq, line_text,
+    SELECT fn, source_seq, line_text, nl,
            (sum(strlen(line_text) + 1) OVER (PARTITION BY fn ORDER BY source_seq) - strlen(line_text) - 1)::BIGINT AS source_offset
     FROM numbered
 ), parsed AS (
     SELECT *, CASE WHEN json_valid(line_text) THEN line_text::JSON END AS jj
     FROM offsets
-    WHERE trim(line_text, E' \t\r') <> ''
+    -- keep_blank keeps blank lines, but not the empty piece after a final \n
+    WHERE CASE WHEN keep_blank THEN NOT (source_seq = nl AND line_text = '')
+               ELSE trim(line_text, E' \t\r') <> '' END
 ), named AS (
     SELECT *, contains(fn, '/subagents/') AS is_sub,
            regexp_extract(fn, '([^/]+)/subagents/', 1) AS root_id
@@ -54,11 +57,12 @@ WITH typed AS (
     SELECT l.*, l.j ->> '$.type' AS record_type,
            CASE l.j ->> '$.type' WHEN 'attachment' THEN l.j ->> '$.attachment.type'
                                  WHEN 'system' THEN l.j ->> '$.subtype' END AS record_subtype
-    FROM chatlog_lines(src, subagents := subagents) l
+    FROM chatlog_lines(src, subagents := subagents, keep_blank := keep_blank, all_files := all_files) l
 )
 SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.j ->> '$.uuid' AS source_id,
        t.record_type, t.record_subtype,
        CASE
+         WHEN trim(t.line_text, E' \t\r') = '' THEN 'blank'
          WHEN t.j IS NULL THEN 'invalid'
          WHEN t.record_type IN ('user', 'assistant') THEN 'emitted'
          WHEN t.record_type = 'attachment' THEN
@@ -87,6 +91,17 @@ SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.
        END AS disposition,
        t.line_text AS record, t.filename
 FROM typed t
+)SQL";
+
+// every line of every file, verbatim: the records plus has_newline rebuild each file byte for byte
+static const char *RAW_RECORDS_SQL = R"SQL(
+SELECT r.filename, r.session_id, r.source_seq, r.source_offset, r.record, r.record_type, r.record_subtype,
+       r.disposition,
+       -- only the last line of a file can lack its \n
+       r.source_offset + strlen(r.record) < f.size AS has_newline
+FROM chatlog_records(src, subagents := subagents, keep_blank := true, all_files := true) r
+JOIN (SELECT t.filename AS fn, t.size FROM read_text(src) t) f ON f.fn = r.filename
+ORDER BY r.filename, r.source_seq
 )SQL";
 
 static const char *EVENTS_SQL = R"SQL(
@@ -543,8 +558,21 @@ ORDER BY ALL
 // clang-format on
 
 static const DefaultTableMacro CHATLOG_MACROS[] = {
-    {DEFAULT_SCHEMA, "chatlog_lines", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, LINES_SQL},
-    {DEFAULT_SCHEMA, "chatlog_records", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, RECORDS_SQL},
+    {DEFAULT_SCHEMA,
+     "chatlog_lines",
+     {"src", nullptr},
+     {{"subagents", "true"}, {"keep_blank", "false"}, {"all_files", "false"}, {nullptr, nullptr}},
+     LINES_SQL},
+    {DEFAULT_SCHEMA,
+     "chatlog_records",
+     {"src", nullptr},
+     {{"subagents", "true"}, {"keep_blank", "false"}, {"all_files", "false"}, {nullptr, nullptr}},
+     RECORDS_SQL},
+    {DEFAULT_SCHEMA,
+     "read_session_records",
+     {"src", nullptr},
+     {{"subagents", "true"}, {nullptr, nullptr}},
+     RAW_RECORDS_SQL},
     {DEFAULT_SCHEMA,
      "read_session_events",
      {"src", nullptr},

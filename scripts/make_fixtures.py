@@ -141,3 +141,18 @@ errors = [
     asst("msg_e2", text("Check done."), out=3, stop="end_turn"),
 ]
 write(ROOT.parent / "errors" / f"{SID}.jsonl", errors)
+
+# raw records: lines the event reader skips, written byte for byte
+REC = ROOT.parent / "records"
+SID = "33333333-4444-5555-6666-777777777777"
+raw = {
+    f"{SID}.jsonl":  # a blank line, a \r\n line, a JSON array, a line that is not JSON
+        b'{"type": "mode", "mode": "normal"}\n\n{"type": "attachment", "attachment": {"type": "date"}}\r\n'
+        b'[1, 2]\nnot json\n',
+    f"{SID}/subagents/helper-b.jsonl":  # no agent- prefix, and no final \n
+        b'{"type": "summary"}\n{"type": "mystery"}',
+    f"{SID}/subagents/agent-c.jsonl": b'{"type": "mode", "mode": "plan"}\n',
+}
+for name, body in raw.items():
+    (REC / name).parent.mkdir(parents=True, exist_ok=True)
+    (REC / name).write_bytes(body)

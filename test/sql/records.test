@@ -1,0 +1,48 @@
+# name: test/sql/records.test
+# description: read_session_records gives every line of every file verbatim, so the files rebuild byte for byte
+# group: [quackie_stack]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/claude/records/**/*.jsonl';
+
+statement ok
+CREATE TABLE r AS SELECT * FROM read_session_records(getvariable('p'));
+
+# round trip: per file, the records and their terminators rebuild the file (md5), for every file read_text sees
+query III
+SELECT count(*), count(*) FILTER (rebuilt.h = md5(t.content)), (SELECT count(*) FROM read_text(getvariable('p')))
+FROM read_text(getvariable('p')) t
+LEFT JOIN (SELECT filename, md5(string_agg(record || CASE WHEN has_newline THEN chr(10) ELSE '' END, '' ORDER BY source_seq)) AS h
+           FROM r GROUP BY filename) rebuilt ON rebuilt.filename = t.filename;
+----
+3	3	3
+
+# a blank line, a \r\n line, a JSON array and a line that is not JSON are all kept, with their byte offsets
+# (offsets computed from the fixture bytes outside the reader)
+query IITTTTT
+SELECT source_seq, source_offset, replace(record, chr(13), '<CR>'), record_type, record_subtype, disposition, has_newline
+FROM r WHERE session_id = '33333333-4444-5555-6666-777777777777' ORDER BY source_seq;
+----
+1	0	{"type": "mode", "mode": "normal"}	mode	NULL	ignored	true
+2	35	(empty)	NULL	NULL	blank	true
+3	36	{"type": "attachment", "attachment": {"type": "date"}}<CR>	attachment	date	ignored	true
+4	92	[1, 2]	NULL	NULL	invalid	true
+5	99	not json	NULL	NULL	invalid	true
+
+# a sub-agent file is read whatever its name prefix; the last line of a file without a final \n has no newline
+query TIITT
+SELECT session_id, source_seq, source_offset, disposition, has_newline FROM r WHERE contains(session_id, '/') ORDER BY ALL;
+----
+33333333-4444-5555-6666-777777777777/agent-c	1	0	ignored	true
+33333333-4444-5555-6666-777777777777/helper-b	1	0	ignored	true
+33333333-4444-5555-6666-777777777777/helper-b	2	20	unknown	false
+
+# the columns, in order
+query T
+SELECT list(column_name ORDER BY ordinal_position)::VARCHAR FROM information_schema.columns WHERE table_name = 'r';
+----
+[filename, session_id, source_seq, source_offset, record, record_type, record_subtype, disposition, has_newline]
