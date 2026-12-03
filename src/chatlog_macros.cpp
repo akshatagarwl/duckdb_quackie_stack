@@ -238,7 +238,8 @@ WITH ln AS MATERIALIZED (
     FROM ln WHERE rtype = 'attachment' AND atype = 'queued_command'
     UNION ALL
     -- harness errors: API errors, hook errors, timed-out hooks, model refusals
-    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'harness', 'error', NULL, NULL,
+    -- a hook error names its tool call in toolUseID; the other errors have no call
+    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'harness', 'error', NULL, j ->> '$.attachment.toolUseID',
            CASE WHEN atype = 'hook_cancelled' THEN 'json' ELSE 'text' END,
            CASE WHEN rtype = 'assistant' THEN text_all
                 WHEN atype = 'hook_blocking_error' THEN j ->> '$.attachment.blockingError'

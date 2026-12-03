@@ -142,6 +142,20 @@ errors = [
 ]
 write(ROOT.parent / "errors" / f"{SID}.jsonl", errors)
 
+# hook errors on a tool call: the error's toolUseID names a call in the same session
+SID = "44444444-5555-6666-7777-888888888888"
+N[0] = 400
+write(ROOT.parent / "hooks" / f"{SID}.jsonl", [
+    user("List the files", "h1", "human"),
+    asst("msg_h1", call("toolu_h1", "Bash", command="ls"), out=5, stop="tool_use"),
+    att("hook_blocking_error", hookName="PreToolUse:Bash", hookEvent="PreToolUse", toolUseID="toolu_h1",
+        blockingError="blocked by the test hook"),
+    att("hook_non_blocking_error", hookName="PostToolUse:Bash", hookEvent="PostToolUse", toolUseID="toolu_h1",
+        command="check.sh", exitCode=1, stdout="", stderr="check.sh failed", durationMs=3),
+    user([result("toolu_h1", "blocked")], "h1"),
+    asst("msg_h2", text("The hook blocked it."), out=4, stop="end_turn"),
+])
+
 # raw records: lines the event reader skips, written byte for byte
 REC = ROOT.parent / "records"
 SID = "33333333-4444-5555-6666-777777777777"

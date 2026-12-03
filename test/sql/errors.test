@@ -103,3 +103,31 @@ query II
 SELECT unknown_records, invalid_records FROM read_session_list(getvariable('p'));
 ----
 0	0
+
+# a hook error carries the call_id of the tool call it names, so it joins to that call
+statement ok
+CREATE TABLE h AS SELECT * FROM read_session_events('test/data/claude/hooks/*.jsonl');
+
+query ITTT
+SELECT e.source_seq, e.call_id, c.tool, c.kind FROM h e JOIN h c ON c.call_id = e.call_id AND c.kind = 'tool_call'
+WHERE e.kind = 'error' ORDER BY e.seq;
+----
+3	toolu_h1	Bash	tool_call
+4	toolu_h1	Bash	tool_call
+
+# the timed-out hook carries its toolUseID too; API errors and refusals have no call
+query IT
+SELECT source_seq, call_id FROM e WHERE kind = 'error' ORDER BY seq;
+----
+2	NULL
+3	toolu_e1
+4	toolu_e2
+5	toolu_e3
+7	NULL
+8	NULL
+
+# the blocks of that session are still valid duck_blocks
+query I
+SELECT (duck_blocks_validate(list({'kind': kind, 'element_type': element_type, 'content': content, 'level': level, 'encoding': encoding, 'attributes': attributes, 'element_order': element_order} ORDER BY element_order))).valid FROM read_session('test/data/claude/hooks/*.jsonl');
+----
+true
