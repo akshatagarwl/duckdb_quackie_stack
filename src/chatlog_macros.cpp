@@ -62,7 +62,11 @@ SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.
          WHEN t.j IS NULL THEN 'invalid'
          WHEN t.record_type IN ('user', 'assistant') THEN 'emitted'
          WHEN t.record_type = 'attachment' THEN
-           CASE WHEN t.record_subtype IN ('queued_command', 'prompt_snapshot', 'skill_listing') THEN 'emitted'
+           CASE WHEN t.record_subtype IN ('queued_command', 'prompt_snapshot', 'skill_listing',
+                                          'hook_blocking_error', 'hook_non_blocking_error') THEN 'emitted'
+                -- a cancelled hook is an error only when it timed out
+                WHEN t.record_subtype = 'hook_cancelled' THEN
+                  CASE WHEN t.j ->> '$.attachment.timedOut' = 'true' THEN 'emitted' ELSE 'ignored' END
                 WHEN t.record_subtype IN (
                   'advisor_tool', 'agent_listing_delta', 'auto_mode', 'command_permissions', 'compact_file_reference',
                   'credential_org', 'critical_system_reminder', 'date', 'deferred_tools_delta', 'deferred_tools_record',
@@ -70,6 +74,8 @@ SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.
                   'invoked_skills', 'mcp_instructions_delta', 'model', 'remote_session_change', 'session_context',
                   'silent_turn_reminder', 'total_tokens_reminder') THEN 'ignored'
                 ELSE 'unknown' END
+         WHEN t.record_type = 'system' AND t.record_subtype IN ('model_refusal_fallback', 'model_refusal_no_fallback')
+           THEN 'emitted'
          WHEN t.record_type IN (
              'agent-name', 'ai-title', 'api-request', 'api-request-blob', 'api-request-shape', 'artifact-autoreact-ledger',
              'artifact-comment-monitor', 'atis-latch', 'bridge-session', 'continued-in', 'cost-state', 'custom-title',
@@ -89,7 +95,8 @@ WITH ln AS MATERIALIZED (
            l.j ->> '$.type' AS rtype, l.j ->> '$.attachment.type' AS atype,
            parse_filename(l.filename, true) AS stem
     FROM chatlog_lines(src, subagents := subagents) l
-    WHERE l.j ->> '$.type' IN ('user', 'assistant', 'attachment')
+    WHERE (l.j ->> '$.type' IN ('user', 'assistant', 'attachment')
+           OR (l.j ->> '$.type' = 'system' AND l.j ->> '$.subtype' IN ('model_refusal_fallback', 'model_refusal_no_fallback')))
       AND CASE WHEN runtime IN ('auto', 'claude-code') THEN true
                ELSE error('chatlog: unsupported runtime ' || runtime || ' (v1 reads claude-code)') END
 ), msg AS (
@@ -149,7 +156,7 @@ WITH ln AS MATERIALIZED (
 ), apart AS (
     SELECT *, unnest(parts) AS part, generate_subscripts(parts, 1) - 1 AS i,
            j ->> '$.message.model' AS mdl
-    FROM rec WHERE rtype = 'assistant'
+    FROM rec WHERE rtype = 'assistant' AND j ->> '$.isApiErrorMessage' IS DISTINCT FROM 'true'
 ), ev AS (
     -- user text, images and compaction summaries
     SELECT fn, sid, source_seq, source_offset, (i * 1000)::BIGINT AS source_part, j,
@@ -215,6 +222,39 @@ WITH ln AS MATERIALIZED (
            json_object('origin', j ->> '$.attachment.origin.kind', 'queued', true)::VARCHAR,
            NULL, NULL
     FROM ln WHERE rtype = 'attachment' AND atype = 'queued_command'
+    UNION ALL
+    -- harness errors: API errors, hook errors, timed-out hooks, model refusals
+    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'harness', 'error', NULL, NULL,
+           CASE WHEN atype = 'hook_cancelled' THEN 'json' ELSE 'text' END,
+           CASE WHEN rtype = 'assistant' THEN text_all
+                WHEN atype = 'hook_blocking_error' THEN j ->> '$.attachment.blockingError'
+                WHEN atype = 'hook_non_blocking_error' THEN j ->> '$.attachment.stderr'
+                WHEN atype = 'hook_cancelled' THEN (j -> '$.attachment')::VARCHAR
+                ELSE j ->> '$.content' END,
+           CASE WHEN rtype = 'assistant' THEN
+                  json_object('apiErrorStatus', j -> '$.apiErrorStatus', 'apiErrorType', j -> '$.apiErrorType',
+                              'apiErrorCode', j -> '$.apiErrorCode', 'error', j -> '$.error')
+                WHEN rtype = 'system' THEN
+                  json_object('apiRefusalCategory', j -> '$.apiRefusalCategory', 'originalModel', j -> '$.originalModel',
+                              'fallbackModel', j -> '$.fallbackModel')
+                WHEN atype = 'hook_cancelled' THEN
+                  json_object('hookName', j -> '$.attachment.hookName', 'hookEvent', j -> '$.attachment.hookEvent',
+                              'timedOut', j -> '$.attachment.timedOut', 'timeoutMs', j -> '$.attachment.timeoutMs',
+                              'durationMs', j -> '$.attachment.durationMs')
+                ELSE json_object('hookName', j -> '$.attachment.hookName', 'hookEvent', j -> '$.attachment.hookEvent',
+                                 'toolUseID', j -> '$.attachment.toolUseID', 'exitCode', j -> '$.attachment.exitCode',
+                                 'blockingError', j -> '$.attachment.blockingError', 'stderr', j -> '$.attachment.stderr')
+           END::VARCHAR,
+           NULL, NULL
+    FROM (
+        SELECT fn, sid, source_seq, source_offset, j, rtype, atype, text_all FROM rec
+        WHERE rtype = 'assistant' AND j ->> '$.isApiErrorMessage' = 'true'
+        UNION ALL
+        SELECT fn, sid, source_seq, source_offset, j, rtype, atype, NULL FROM ln
+        WHERE rtype = 'system'
+           OR atype IN ('hook_blocking_error', 'hook_non_blocking_error')
+           OR (atype = 'hook_cancelled' AND j ->> '$.attachment.timedOut' = 'true')
+    )
     UNION ALL
     -- system prompt and skill list, only when the text changes
     SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'system', kd, NULL, NULL, 'markdown', body, NULL, NULL, NULL

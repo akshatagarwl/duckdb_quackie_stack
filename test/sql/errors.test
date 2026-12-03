@@ -1,0 +1,105 @@
+# name: test/sql/errors.test
+# description: harness errors: API errors, hook errors, timed-out hooks and model refusals are kind error
+# group: [quackie_stack]
+
+require quackie_stack
+
+require json
+
+# the folder that holds markdown and duck_block_utils; `make test-require` sets it
+require-env CHATLOG_DEPS
+
+# fixture lines: 1 user, 2 API error, 3 hook_blocking_error, 4 hook_non_blocking_error,
+# 5 hook_cancelled timedOut, 6 hook_cancelled, 7 model_refusal_fallback, 8 model_refusal_no_fallback,
+# 9 stop_hook_summary with hookErrors, 10 informational warning, 11 agent reply
+statement ok
+SET VARIABLE p = 'test/data/claude/errors/*.jsonl';
+
+statement ok
+LOAD '${CHATLOG_DEPS}/markdown.duckdb_extension';
+
+statement ok
+LOAD '${CHATLOG_DEPS}/duck_block_utils.duckdb_extension';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_session_events(getvariable('p'));
+
+# each harness error is one event, from the harness, with its text where the record has one
+query ITTT
+SELECT source_seq, actor, format, content FROM e WHERE kind = 'error' AND source_seq <> 5 ORDER BY seq;
+----
+2	harness	text	API Error: synthetic overload
+3	harness	text	blocked by the test hook
+4	harness	text	check.sh failed
+7	harness	text	Refused; retried on model-y
+8	harness	text	Refused; no fallback
+
+# the timed-out hook has no text: its content is the attachment
+query ITTT
+SELECT source_seq, actor, format, content::JSON ->> '$.type' FROM e WHERE kind = 'error' AND source_seq = 5;
+----
+5	harness	json	hook_cancelled
+
+# data holds the keys of the proposed mapping (inventory part 3)
+query IT
+SELECT source_seq, list_sort(json_keys(data::JSON))::VARCHAR FROM e WHERE kind = 'error' ORDER BY seq;
+----
+2	[apiErrorCode, apiErrorStatus, apiErrorType, error]
+3	[blockingError, exitCode, hookEvent, hookName, stderr, toolUseID]
+4	[blockingError, exitCode, hookEvent, hookName, stderr, toolUseID]
+5	[durationMs, hookEvent, hookName, timedOut, timeoutMs]
+7	[apiRefusalCategory, fallbackModel, originalModel]
+8	[apiRefusalCategory, fallbackModel, originalModel]
+
+# the values come from the record
+query ITTTTT
+SELECT source_seq, data::JSON ->> '$.apiErrorStatus', data::JSON ->> '$.exitCode', data::JSON ->> '$.timedOut',
+       data::JSON ->> '$.fallbackModel', coalesce(data::JSON ->> '$.hookName', data::JSON ->> '$.apiRefusalCategory')
+FROM e WHERE kind = 'error' ORDER BY seq;
+----
+2	529	NULL	NULL	NULL	NULL
+3	NULL	NULL	NULL	NULL	PreToolUse:Bash
+4	NULL	2	NULL	NULL	PostToolUse:Bash
+5	NULL	NULL	true	NULL	Stop
+7	NULL	NULL	NULL	model-y	cat_a
+8	NULL	NULL	NULL	NULL	cat_b
+
+# a cancelled hook that did not time out, the stop-hook summary and the informational warning give no event
+query I
+SELECT count(*) FROM e WHERE source_seq IN (6, 9, 10);
+----
+0
+
+# the API error is not an agent message any more; the real reply still is
+query ITT
+SELECT source_seq, actor, kind FROM e WHERE source_seq IN (2, 11) ORDER BY seq;
+----
+2	harness	error
+11	agent	message
+
+# read_session gives every harness error the block role harness_error
+query I
+SELECT list(attributes['source_seq']::INT ORDER BY element_order)::VARCHAR FROM read_session(getvariable('p')) WHERE attributes['role'] = 'harness_error';
+----
+[2, 3, 4, 5, 7, 8]
+
+# the ledger: the mapped records are emitted, the rest of the hook and system records ignored, none unknown
+query IT
+SELECT source_seq, disposition FROM chatlog_records(getvariable('p')) ORDER BY source_seq;
+----
+1	emitted
+2	emitted
+3	emitted
+4	emitted
+5	emitted
+6	ignored
+7	emitted
+8	emitted
+9	ignored
+10	ignored
+11	emitted
+
+query II
+SELECT unknown_records, invalid_records FROM read_session_list(getvariable('p'));
+----
+0	0

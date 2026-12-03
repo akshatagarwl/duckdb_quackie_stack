@@ -108,3 +108,36 @@ write(sub / "workflows" / "w1" / "agent-a3.jsonl",
 (sub / "workflows" / "w1" / "agent-a3.meta.json").write_text(json.dumps(
     {"agentType": "general-purpose", "description": "Nested check", "toolUseId": "toolu_s2", "spawnDepth": 2}))
 (sub / "workflows" / "w1" / "journal.jsonl").write_text('{"type":"started"}\n')
+
+# harness errors: a separate session, so the fixture above keeps its byte offsets.
+# Key names follow the harness; every value is invented.
+SID = "22222222-3333-4444-5555-666666666666"
+N[0] = 300
+first = user("Run the check", "e1", "human")
+api_err = asst("msg_e1", text("API Error: synthetic overload"), out=0, stop="stop_sequence",
+               isApiErrorMessage=True, apiErrorStatus=529, apiErrorType="overloaded_error", apiErrorCode="E_SYN",
+               error="overloaded")
+api_err["message"]["model"] = "<synthetic>"
+errors = [
+    first,
+    api_err,
+    att("hook_blocking_error", hookName="PreToolUse:Bash", hookEvent="PreToolUse", toolUseID="toolu_e1",
+        blockingError="blocked by the test hook"),
+    att("hook_non_blocking_error", hookName="PostToolUse:Bash", hookEvent="PostToolUse", toolUseID="toolu_e2",
+        command="check.sh", exitCode=2, stdout="", stderr="check.sh failed", durationMs=12),
+    att("hook_cancelled", hookName="Stop", hookEvent="Stop", toolUseID="toolu_e3", command="slow.sh",
+        durationMs=5001, timedOut=True, timeoutMs=5000),
+    att("hook_cancelled", hookName="Stop", hookEvent="Stop", toolUseID="toolu_e4"),
+    rec("system", subtype="model_refusal_fallback", level="warning", content="Refused; retried on model-y",
+        isMeta=False, apiRefusalCategory="cat_a", apiRefusalExplanation="test", refusedUserMessageUuid="u301",
+        retractedMessageUuids=[], originalModel="model-x", fallbackModel="model-y", requestId="req_1"),
+    rec("system", subtype="model_refusal_no_fallback", level="warning", content="Refused; no fallback",
+        isMeta=False, apiRefusalCategory="cat_b", apiRefusalExplanation="test", refusedUserMessageUuid="u301",
+        retractedMessageUuids=[], originalModel="model-x", requestId="req_2"),
+    rec("system", subtype="stop_hook_summary", hookErrors=["slow.sh failed"], failedHookErrorIndexes=[0],
+        hookInfos=[], hookCount=1, hasOutput=False, preventedContinuation=False, stopReason="", toolUseID="toolu_e5",
+        level="warning"),
+    rec("system", subtype="informational", level="warning", content="A synthetic warning"),
+    asst("msg_e2", text("Check done."), out=3, stop="end_turn"),
+]
+write(ROOT.parent / "errors" / f"{SID}.jsonl", errors)
