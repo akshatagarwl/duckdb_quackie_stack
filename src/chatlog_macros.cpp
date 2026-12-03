@@ -103,7 +103,8 @@ FROM read_session_ledger(src, subagents := subagents, keep_blank := true, all_fi
 ORDER BY r.filename, r.source_seq
 )SQL";
 
-static const char *EVENTS_SQL = R"SQL(
+// The Claude Code front: Claude Code records to event rows. read_session_events adds the shared tail.
+static const char *EV_CLAUDE_CODE_SQL = R"SQL(
 WITH ln AS MATERIALIZED (
     SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.source_offset, l.j,
            l.j ->> '$.type' AS rtype, l.j ->> '$.attachment.type' AS atype,
@@ -111,8 +112,6 @@ WITH ln AS MATERIALIZED (
     FROM read_session_lines(src, subagents := subagents) l
     WHERE (l.j ->> '$.type' IN ('user', 'assistant', 'attachment')
            OR (l.j ->> '$.type' = 'system' AND l.j ->> '$.subtype' IN ('model_refusal_fallback', 'model_refusal_no_fallback')))
-      AND CASE WHEN runtime IN ('auto', 'claude-code') THEN true
-               ELSE error('quackie_stack: unsupported runtime ' || runtime || ' (v1 reads claude-code)') END
 ), msg AS (
     SELECT *,
            CASE json_type(j, '$.message.content')
@@ -282,6 +281,15 @@ WITH ln AS MATERIALIZED (
         FROM ln WHERE rtype = 'attachment' AND atype IN ('prompt_snapshot', 'skill_listing')
     )
     QUALIFY body IS DISTINCT FROM lag(body) OVER (PARTITION BY fn, atype ORDER BY source_seq)
+)
+SELECT ev.*, 'claude-code' AS runtime FROM ev
+)SQL";
+
+static const char *EVENTS_SQL = R"SQL(
+WITH ev AS (
+    SELECT c.* FROM quackie_stack_ev_claude_code(src, subagents := subagents) c
+    WHERE CASE WHEN runtime IN ('auto', 'claude-code') THEN true
+               ELSE error('quackie_stack: unsupported runtime ' || runtime || ' (v1 reads claude-code)') END
 ), usage AS (
     -- one row per model message: its last record has the final counts
     SELECT fn, mid, arg_max(j, source_seq) AS lj, min(source_seq * 1000000 + source_part) AS first_key
@@ -573,6 +581,11 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
      {"src", nullptr},
      {{"subagents", "true"}, {nullptr, nullptr}},
      RAW_RECORDS_SQL},
+    {DEFAULT_SCHEMA,
+     "quackie_stack_ev_claude_code",
+     {"src", nullptr},
+     {{"subagents", "true"}, {nullptr, nullptr}},
+     EV_CLAUDE_CODE_SQL},
     {DEFAULT_SCHEMA,
      "read_session_events",
      {"src", nullptr},
