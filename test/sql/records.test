@@ -46,3 +46,9 @@ query T
 SELECT list(column_name ORDER BY ordinal_position)::VARCHAR FROM information_schema.columns WHERE table_name = 'r';
 ----
 [filename, session_id, source_seq, source_offset, record, record_type, record_subtype, disposition, has_newline]
+
+# a file that is not valid UTF-8 fails the whole read: read_text refuses it (a known limit, see README)
+statement error
+SELECT count(*) FROM read_session_records('test/data/claude/badutf8/*.jsonl');
+----
+<REGEX>:.*read_text: could not read content of file .*badutf8.* as valid UTF-8.*

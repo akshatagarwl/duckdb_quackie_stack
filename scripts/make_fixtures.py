@@ -170,3 +170,9 @@ raw = {
 for name, body in raw.items():
     (REC / name).parent.mkdir(parents=True, exist_ok=True)
     (REC / name).write_bytes(body)
+
+# invalid UTF-8: a write cut inside a multi-byte character. read_text refuses the file, so every
+# macro fails on a glob that holds it. Its own folder, so no other test reads it.
+BAD = ROOT.parent / "badutf8" / "55555555-6666-7777-8888-999999999999.jsonl"
+BAD.parent.mkdir(parents=True, exist_ok=True)
+BAD.write_bytes(b'{"type": "mode", "mode": "normal"}\n{"type": "custom-title", "customTitle": "caf\xc3')
