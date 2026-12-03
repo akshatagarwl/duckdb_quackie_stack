@@ -1,0 +1,67 @@
+# name: test/sql/mutations.test
+# description: acceptance 10: one check per prototype defect; each fails when its defect is put back into src/chatlog_macros.cpp
+# group: [quackie_stack]
+
+require quackie_stack
+
+require json
+
+# the folder that holds markdown and duck_block_utils; `make test-require` sets it
+require-env CHATLOG_DEPS
+
+statement ok
+SET VARIABLE p = 'test/data/claude/proj/**/*.jsonl';
+
+statement ok
+LOAD '${CHATLOG_DEPS}/markdown.duckdb_extension';
+
+statement ok
+LOAD '${CHATLOG_DEPS}/duck_block_utils.duckdb_extension';
+
+statement ok
+CREATE TABLE b AS SELECT * FROM read_session(getvariable('p'));
+
+# parent: the nearest earlier block with a lower level
+statement ok
+CREATE TABLE bp AS
+SELECT c.*, (SELECT arg_max(p.level, p.element_order) FROM b p WHERE p.filename = c.filename AND p.element_order < c.element_order AND p.level < c.level) AS parent_level,
+       (SELECT arg_max(coalesce(p.attributes['role'], p.element_type), p.element_order) FROM b p WHERE p.filename = c.filename AND p.element_order < c.element_order AND p.level < c.level) AS parent_role
+FROM b c WHERE c.level > 0;
+
+# mutation "level+2": level is tree depth only, so a block sits exactly one level under its parent,
+# also before the first turn
+query I
+SELECT count(*) FROM bp WHERE level <> parent_level + 1;
+----
+0
+
+query TII
+SELECT attributes['event'], level, parent_level FROM bp WHERE attributes['event'] IN ('system_prompt', 'skill_list') ORDER BY 1;
+----
+skill_list	2	1
+system_prompt	2	1
+
+# mutation "no startup section": records before the first turn go in one startup section
+query TI
+SELECT right(parse_filename(filename, true), 8), count(*) FROM b WHERE attributes['role'] = 'startup' GROUP BY filename ORDER BY 1;
+----
+55555555	1
+
+query TT
+SELECT attributes['event'], parent_role FROM bp WHERE attributes['event'] IN ('system_prompt', 'skill_list') ORDER BY 1;
+----
+skill_list	startup
+system_prompt	startup
+
+# mutation "sender from record type": the speaker is the sender of the message, not the record type.
+# Every one of these source records has type user or attachment; only the human-origin ones are the user.
+query TTT
+SELECT b.attributes['speaker'], l.j ->> '$.type', coalesce(l.j ->> '$.origin.kind', l.j ->> '$.attachment.origin.kind')
+FROM b JOIN chatlog_lines(getvariable('p')) l ON l.filename = b.filename AND l.source_seq = b.attributes['source_seq']::BIGINT
+WHERE b.element_type = 'blockquote' AND b.attributes['event'] = 'message' AND contains(b.filename, '55555555.jsonl')
+ORDER BY b.element_order;
+----
+user	user	human
+peer	user	peer
+harness	user	task-notification
+user	attachment	human
