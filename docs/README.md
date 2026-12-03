@@ -78,8 +78,8 @@ tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, cof_doc_id, 
 
 `cof_doc_id` is the key of the search-index document that the event belongs to. It is not unique
 per event: several events can share one key. The key is the session id, a colon and the byte offset
-of the source line (`<session id>:758`), plus `#tu<i>` for a tool call or `#tr<i>` for a tool
-result. `<i>` is the index of the part in the record's content list, from 0.
+of the source line (`<session id>:758`), plus `#tu<i>` for a `tool_use` part or `#tr<i>` for a
+`tool_result` part. `<i>` is the index of the part in the record's content list, from 0.
 
 Two cases give several events one key:
 
@@ -92,11 +92,14 @@ Two cases give several events one key:
 
 - every event from a side-chain record (`isSidechain` is true);
 - every agent event from a record whose model is `<synthetic>`;
-- a user text part when the record's text is empty, or holds only injected blocks
-  (`<system-reminder>`, `<cross-session-message>`, `<agent-message>`, `<task-notification>`),
-  except in a compaction summary;
+- a user text part when the record's text is empty, also in a compaction summary;
+- a user text part when the record's text holds only injected blocks (`<system-reminder>`,
+  `<cross-session-message>`, `<agent-message>`, `<task-notification>`), except in a compaction
+  summary;
 - an agent text part when the record's text is empty;
 - a tool result whose text is empty, such as a result that holds only an image;
+- a `server_tool_use` part (kind `tool_call`) and an `advisor_tool_result` part (kind
+  `tool_result`): only `tool_use` and `tool_result` parts get a `#tu<i>` or `#tr<i>` key;
 - every other event: thinking parts, images, queued input, harness errors, system prompts and
   skill lists.
 
