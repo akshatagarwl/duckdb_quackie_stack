@@ -113,3 +113,21 @@ query TTT
 SELECT source_id, parent_source_id, ts FROM e WHERE source_seq = 29;
 ----
 e000001c	e000000a	2026-01-01T00:00:28.000Z
+
+# departure g: a system message with an empty body and no tool change gives no system_prompt event
+query I
+SELECT count(*) FROM read_session_events('test/data/pi/sysempty/no-change/*.jsonl') WHERE kind = 'system_prompt';
+----
+0
+
+# the file still reads: the user message is there
+query TT
+SELECT kind, content FROM read_session_events('test/data/pi/sysempty/no-change/*.jsonl');
+----
+message	Hello
+
+# an empty body with a tool change still gives one system_prompt event, empty, with the change in data
+query TTT
+SELECT kind, content, data FROM read_session_events('test/data/pi/sysempty/tool-change/*.jsonl') WHERE kind = 'system_prompt';
+----
+system_prompt	(empty)	{"toolsAdded":null,"toolsRemoved":["bash"]}

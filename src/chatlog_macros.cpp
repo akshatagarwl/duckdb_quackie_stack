@@ -389,9 +389,10 @@ WITH ln AS MATERIALIZED (
     FROM rec WHERE rtype = 'message' AND role = 'system'
 ), sysb AS (
     SELECT *,
-           concat_ws(chr(10) || chr(10), nullif(trim(ctext, E' \t\r\n'), ''),
+           -- concat_ws of all-NULL arguments is '', not NULL: nullif makes an empty body NULL
+           nullif(concat_ws(chr(10) || chr(10), nullif(trim(ctext, E' \t\r\n'), ''),
                      nullif(array_to_string(list_transform(ks, lambda k: '## ' || k || chr(10) || chr(10) ||
-                            coalesce(secs ->> ('$."' || k || '"'), '(removed)')), chr(10) || chr(10)), '')) AS body,
+                            coalesce(secs ->> ('$."' || k || '"'), '(removed)')), chr(10) || chr(10)), '')), '') AS body,
            secs ->> '$.skills' AS skills_raw
     FROM sys
 ), ev AS (

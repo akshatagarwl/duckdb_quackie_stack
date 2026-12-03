@@ -271,6 +271,17 @@ write(PI / "proj" / "--fixture--" / f"2026-01-01T01-00-00-000Z_{PI_FORK}.jsonl",
     pi_asst([{"type": "text", "text": "Forked reply"}], "stop", (1, 1, 0, 0)),
 ])
 
+# departure g: a system message with an empty body. One file per case, because the text dedup
+# (lag over the file) would hide the second empty event behind the first.
+for k, (stem, extra) in enumerate([("no-change", {}), ("tool-change", {"toolsRemoved": ["bash"]})]):
+    sid = f"01900000-0000-7000-8000-00000000001{k}"
+    PI_N[0] = 0x200 + 0x10 * k
+    write(PI / "sysempty" / stem / f"2026-01-01T03-00-00-000Z_{sid}.jsonl", [
+        {"type": "session", "version": 3, "id": sid, "timestamp": "2026-01-01T03:00:00.000Z", "cwd": "/work/pi"},
+        pi_msg("system", None, content="", sections={}, **extra),
+        pi_msg("user", content="Hello"),
+    ])
+
 # raw records: a header, a blank line, a line that is not JSON, and no final \n
 (PI / "records" / "--fixture--").mkdir(parents=True, exist_ok=True)
 (PI / "records" / "--fixture--" / "2026-01-01T02-00-00-000Z_01900000-0000-7000-8000-000000000003.jsonl").write_bytes(

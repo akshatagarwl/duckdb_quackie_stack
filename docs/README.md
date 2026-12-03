@@ -219,7 +219,8 @@ pi writes one file per session: `~/.pi/agent/sessions/--<path>--/<timestamp>_<se
 - A user message of only `<cof-say>` blocks is from a peer and opens a run. Other user text opens
   a turn. A user message with no text (an image only) opens nothing.
 - A `system` message gives one `system_prompt` event: its content, then each section as
-  `## <name>`, in file order. A section set to `null` shows `(removed)`. The `skills` section gives
+  `## <name>`, in file order. A section set to `null` shows `(removed)`. A message with an empty
+  body and no `toolsAdded` or `toolsRemoved` gives no event. The `skills` section gives
   one `skill_list` event, with one `- name: description` line per skill.
 - An assistant message that stops with `error` or `aborted` gives an `error` event (actor
   `harness`), after its parts.
