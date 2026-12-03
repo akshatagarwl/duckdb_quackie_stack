@@ -14,9 +14,6 @@ include extension-ci-tools/makefiles/duckdb_extension.Makefile
 # `make test` passes when `require quackie_stack` skips every file. This target fails
 # instead, and prints the assertion count to report.
 .PHONY: test-require
-# read_session needs two community extensions. The test runner has an empty home, so
-# the tests load them from this folder.
-CHATLOG_DEPS ?= $(HOME)/.duckdb/extensions/v2.0.1/linux_amd64
-
+# The tests that need markdown and duck_block_utils install them from the community repository.
 test-require:
-	CHATLOG_DEPS=$(CHATLOG_DEPS) ./build/release/test/unittest --require quackie_stack "$(TESTS_BASE_DIRECTORY)*"
+	./build/release/test/unittest --require quackie_stack "$(TESTS_BASE_DIRECTORY)*"

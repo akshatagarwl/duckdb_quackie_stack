@@ -6,17 +6,21 @@ require quackie_stack
 
 require json
 
-# the folder that holds markdown and duck_block_utils; `make test-require` sets it
-require-env CHATLOG_DEPS
-
 statement ok
 SET VARIABLE p = 'test/data/claude/proj/**/*.jsonl';
 
+# read_session needs two community extensions: the test installs them, so CI runs this file too
 statement ok
-LOAD '${CHATLOG_DEPS}/markdown.duckdb_extension';
+INSTALL markdown FROM community;
 
 statement ok
-LOAD '${CHATLOG_DEPS}/duck_block_utils.duckdb_extension';
+LOAD markdown;
+
+statement ok
+INSTALL duck_block_utils FROM community;
+
+statement ok
+LOAD duck_block_utils;
 
 statement ok
 CREATE TABLE b AS SELECT * FROM read_session(getvariable('p'));
