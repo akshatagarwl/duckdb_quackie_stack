@@ -1,0 +1,57 @@
+# name: test/sql/pi_blocks.test
+# description: pi adapter: read_session builds valid duck_blocks from pi events; a tool result sits one level under its call
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/pi/proj/**/*.jsonl';
+
+statement ok
+INSTALL markdown FROM community;
+
+statement ok
+LOAD markdown;
+
+statement ok
+INSTALL duck_block_utils FROM community;
+
+statement ok
+LOAD duck_block_utils;
+
+statement ok
+CREATE TABLE b AS SELECT * FROM read_session(getvariable('p'));
+
+query TT
+SELECT right(parse_filename(filename, true), 4), (duck_blocks_validate(list({'kind': kind, 'element_type': element_type, 'content': content, 'level': level, 'encoding': encoding, 'attributes': attributes, 'element_order': element_order} ORDER BY element_order))).valid
+FROM b GROUP BY filename ORDER BY 1;
+----
+0001	true
+0002	true
+
+query TTT
+SELECT attributes['runtime'], attributes['session_id'][-4:], content FROM b WHERE element_type = 'document' OR (element_type = 'heading' AND attributes['id'] = 'session') ORDER BY filename, element_order;
+----
+pi	0001	NULL
+NULL	NULL	Pi fixture session
+pi	0002	NULL
+NULL	NULL	pi session
+
+# the "pi result level" defect of the prototype (design section 4): each tool result sits
+# exactly one level under its call section. Turning c.lv + 1 into c.lv + 2 in read_session makes
+# this query fail (red log kept with the branch report).
+query II
+WITH c AS (SELECT filename, attributes['call_id'] id, level FROM b WHERE attributes['event'] = 'tool_call'),
+r AS (SELECT filename, attributes['call_id'] id, level FROM b WHERE attributes['event'] = 'tool_result'),
+n AS (SELECT r.level - c.level d FROM r JOIN c USING (filename, id))
+SELECT count(*), count(*) FILTER (d <> 1) FROM n;
+----
+5	0
+
+# the skill list becomes list items, one per skill
+query T
+SELECT list(attributes['name'] ORDER BY element_order)::VARCHAR FROM b WHERE element_type = 'list_item' AND attributes['name'] IS NOT NULL AND filename LIKE '%0001.jsonl';
+----
+[alpha, beta, alpha, beta, gamma]

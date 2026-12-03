@@ -1,0 +1,115 @@
+# name: test/sql/pi_events.test
+# description: pi adapter: one event per message part, runtime and session id, turns and runs, usage, calls, errors
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/pi/proj/--fixture--/2026-01-01T00-00-00-000Z_01900000-0000-7000-8000-000000000001.jsonl';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_session_events(getvariable('p'));
+
+# every part of every context entry is one event (counted by hand from scripts/make_fixtures.py)
+query TI
+SELECT kind, count(*) FROM e GROUP BY kind ORDER BY kind;
+----
+compaction	1
+error	2
+message	10
+skill_list	2
+system_prompt	2
+thinking	2
+tool_call	4
+tool_result	5
+
+# the runtime is detected from the header, and the session id is the header id, not the <ts>_<id> stem
+query TTI
+SELECT DISTINCT runtime, session_id, count(*) OVER () FROM e;
+----
+pi	01900000-0000-7000-8000-000000000001	28
+
+# an explicit runtime := 'pi' reads the same rows
+query I
+SELECT count(*) FROM read_session_events(getvariable('p'), runtime := 'pi');
+----
+28
+
+# typed user text opens a turn; a peer (<cof-say> only) and an extension message open runs;
+# an image-only user message opens nothing
+query ITIIT
+SELECT source_seq, trigger, turn, run, actor FROM e WHERE trigger IS NOT NULL ORDER BY seq;
+----
+5	turn	1	0	user
+12	run	1	1	peer
+15	run	1	2	harness
+20	turn	2	0	user
+29	turn	3	0	user
+
+query TIT
+SELECT actor, turn, trigger FROM e WHERE source_seq = 6;
+----
+user	1	NULL
+
+# the system prompt and the skill list before the first turn are startup: no turn, no run
+query TIITT
+SELECT kind, source_seq, turn, run, replace(content, chr(10), '\n') FROM e WHERE kind IN ('system_prompt', 'skill_list') ORDER BY seq;
+----
+system_prompt	4	NULL	NULL	## preamble\n\nYou are a test agent.\n\n## tools\n\n<tools>\n- read\n</tools>
+skill_list	4	NULL	NULL	- alpha: does a\n- beta: does b
+system_prompt	14	1	1	## tools\n\n(removed)
+skill_list	14	1	1	- alpha: does a\n- beta: does b\n- gamma: does g
+
+# usage: on the first event of each assistant entry only, with the fixture's counts
+query IITIIII
+SELECT source_seq, source_part, model, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write
+FROM e WHERE tokens_input IS NOT NULL ORDER BY seq;
+----
+7	0	model-p	10	20	100	50
+10	0	model-p	11	5	100	0
+11	0	model-p	12	4	100	0
+13	0	model-p	13	3	100	0
+21	0	model-p	14	6	100	0
+
+query I
+SELECT count(*) FROM e WHERE tokens_output IS NOT NULL AND source_part > 0;
+----
+0
+
+# every result names the call it answers, with the same tool
+query TTTT
+SELECT c.call_id, c.tool, r.tool, r.actor FROM e c JOIN e r ON r.call_id = c.call_id AND r.kind = 'tool_result'
+WHERE c.kind = 'tool_call' ORDER BY c.seq, r.seq;
+----
+call_1	bash	bash	tool
+call_2	read	read	tool
+call_2	read	read	tool
+call_3	bash	bash	tool
+e0000018	bash	bash	tool
+
+# a user shell command is a call by the user
+query TT
+SELECT actor, data FROM e WHERE kind = 'tool_call' AND call_id = 'e0000018';
+----
+user	{"input":{"command":"git status"}}
+
+# an aborted response and an API error are harness errors, with the error message
+query ITT
+SELECT source_seq, actor, content FROM e WHERE kind = 'error' ORDER BY seq;
+----
+23	harness	Operation aborted
+24	harness	synthetic overload
+
+# a tool error stays in data; it is not an error event
+query T
+SELECT data::JSON ->> '$.is_error' FROM e WHERE kind = 'tool_result' AND call_id = 'call_2' AND source_part = 0;
+----
+true
+
+# source and parent ids come from the entry; a branch keeps its own parentId
+query TTT
+SELECT source_id, parent_source_id, ts FROM e WHERE source_seq = 29;
+----
+e000001c	e000000a	2026-01-01T00:00:28.000Z

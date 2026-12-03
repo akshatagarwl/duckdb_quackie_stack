@@ -176,3 +176,114 @@ for name, body in raw.items():
 BAD = ROOT.parent / "badutf8" / "55555555-6666-7777-8888-999999999999.jsonl"
 BAD.parent.mkdir(parents=True, exist_ok=True)
 BAD.write_bytes(b'{"type": "mode", "mode": "normal"}\n{"type": "custom-title", "customTitle": "caf\xc3')
+
+# pi (pi-coding-agent) sessions: synthetic, key names from pi 1.7.0 docs/session-format.md and
+# docs/message-types.md. Every value is invented.
+PI = ROOT.parent.parent / "pi"
+PI_SID = "01900000-0000-7000-8000-000000000001"
+PI_N = [0]
+
+
+def pi_rec(type_, parent="prev", **kw):
+    PI_N[0] += 1
+    out = {"type": type_, "id": f"e{PI_N[0]:07x}",
+           "parentId": f"e{PI_N[0] - 1:07x}" if parent == "prev" else parent,
+           "timestamp": f"2026-01-01T00:{PI_N[0] // 60:02d}:{PI_N[0] % 60:02d}.000Z"}
+    out.update(kw)
+    return out
+
+
+def pi_msg(role, parent="prev", **kw):
+    return pi_rec("message", parent, message={"role": role, **kw, "timestamp": 1767225600000 + PI_N[0]})
+
+
+def pi_usage(i, o, r, w):
+    return {"input": i, "output": o, "cacheRead": r, "cacheWrite": w, "totalTokens": i + o + r + w,
+            "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
+
+
+def pi_asst(content, stop, usage=(0, 0, 0, 0), **kw):
+    return pi_msg("assistant", content=content, api="anthropic-messages", provider="prov-x", model="model-p",
+                  usage=pi_usage(*usage), stopReason=stop, **kw)
+
+
+def pi_skills(*names):
+    body = "".join(f"<skill>\n<name>{n}</name>\n<description>does {n[0]}</description>\n"
+                   f"<location>/skills/{n}/SKILL.md</location>\n</skill>\n" for n in names)
+    return f"<skills>\nSkills you can load.\n<available_skills>\n{body}</available_skills>\n</skills>"
+
+
+IMG = {"type": "image", "data": "aGk=", "mimeType": "image/png"}
+pi1 = [
+    {"type": "session", "version": 3, "id": PI_SID, "timestamp": "2026-01-01T00:00:00.000Z", "cwd": "/work/pi"},
+    pi_rec("model_change", None, provider="prov-x", modelId="model-p"),
+    pi_rec("thinking_level_change", thinkingLevel="high"),
+    pi_msg("system", content="", sections={"preamble": "You are a test agent.", "tools": "<tools>\n- read\n</tools>",
+                                           "skills": pi_skills("alpha", "beta")},
+           toolsAdded=[{"name": "read", "description": "Read a file", "parameters": {}},
+                       {"name": "bash", "description": "Run a command", "parameters": {}}]),
+    pi_msg("user", content="Please **list** files 🦆"),
+    pi_msg("user", content=[IMG]),
+    pi_asst([{"type": "thinking", "thinking": "I will look."}, {"type": "text", "text": "I run **two** calls."},
+             {"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {"command": "ls"}},
+             {"type": "toolCall", "id": "call_2", "name": "read", "arguments": {"path": "/x/a.txt"}}],
+            "toolUse", (10, 20, 100, 50), thinkingLevel="high"),
+    pi_msg("toolResult", toolCallId="call_1", toolName="bash", content=[{"type": "text", "text": "a.txt\nb.txt"}],
+           isError=False),
+    pi_msg("toolResult", toolCallId="call_2", toolName="read", content=[{"type": "text", "text": "picture:"}, IMG],
+           isError=True),
+    pi_asst([{"type": "thinking", "thinking": "Two files."}], "toolUse", (11, 5, 100, 0)),
+    pi_asst([{"type": "text", "text": "Done. Two files."}], "stop", (12, 4, 100, 0)),
+    pi_msg("user", content='<cof-say as="cli" from="peer-a">hi from peer</cof-say>\n'),
+    pi_asst([{"type": "text", "text": "Reply to peer"}], "stop", (13, 3, 100, 0)),
+    pi_msg("system", content="", sections={"skills": pi_skills("alpha", "beta", "gamma"), "tools": None}),
+    pi_rec("custom_message", customType="ext-a", content="Extension context", display=True),
+    pi_rec("custom", customType="ext-a", data={"count": 1}),
+    pi_rec("label", targetId="e0000004", label="checkpoint-1"),
+    pi_rec("session_info", name="Pi fixture session"),
+    pi_rec("usage", kind="cache_warm", provider="prov-x", model="model-p", usage=pi_usage(0, 0, 500, 0)),
+    pi_msg("user", content="Run the slow check"),
+    pi_asst([{"type": "toolCall", "id": "call_3", "name": "bash", "arguments": {"command": "sleep 9"}}], "toolUse",
+            (14, 6, 100, 0)),
+    pi_msg("toolResult", toolCallId="call_3", toolName="bash", content=[{"type": "text", "text": "Command aborted"}],
+           isError=True),
+    pi_asst([], "aborted", errorMessage="Operation aborted"),
+    pi_asst([], "error", errorMessage="synthetic overload", rawStopReason="overloaded"),
+    pi_msg("bashExecution", command="git status", output="clean", exitCode=0, cancelled=False, truncated=False),
+    pi_rec("context_edit", targetId="e0000004", replacement=None),
+    pi_rec("compaction", summary="Summary: files listed.", firstKeptEntryId="e0000013", tokensBefore=900,
+           systemMessage={"role": "system", "content": "You are a test agent.", "toolsAdded": [], "timestamp": 1},
+           usage=pi_usage(1, 2, 3, 4)),
+    pi_rec("branch_summary", fromId="e0000013", summary="Branch tried approach A."),
+    pi_msg("user", parent="e000000a", content="Third request"),
+    pi_rec("future_entry"),
+    pi_msg("futureRole", content="?"),
+]
+write(PI / "proj" / "--fixture--" / f"2026-01-01T00-00-00-000Z_{PI_SID}.jsonl", pi1)
+
+# a fork of the session above: its header names the parent file
+PI_FORK = "01900000-0000-7000-8000-000000000002"
+PI_N[0] = 0x100
+write(PI / "proj" / "--fixture--" / f"2026-01-01T01-00-00-000Z_{PI_FORK}.jsonl", [
+    {"type": "session", "version": 3, "id": PI_FORK, "timestamp": "2026-01-01T01:00:00.000Z", "cwd": "/work/pi",
+     "parentSession": f"/home/u/.pi/agent/sessions/--fixture--/2026-01-01T00-00-00-000Z_{PI_SID}.jsonl"},
+    pi_msg("user", None, content="Forked request"),
+    pi_asst([{"type": "text", "text": "Forked reply"}], "stop", (1, 1, 0, 0)),
+])
+
+# raw records: a header, a blank line, a line that is not JSON, and no final \n
+(PI / "records" / "--fixture--").mkdir(parents=True, exist_ok=True)
+(PI / "records" / "--fixture--" / "2026-01-01T02-00-00-000Z_01900000-0000-7000-8000-000000000003.jsonl").write_bytes(
+    b'{"type": "session", "version": 3, "id": "01900000-0000-7000-8000-000000000003", "cwd": "/w"}\n\nnot json')
+
+# runtime detection, one file per case
+DET = PI.parent / "detect"
+DET.mkdir(parents=True, exist_ok=True)
+for name, body in {
+    "agy.jsonl": b'{"step_index": 0, "source": "user"}\n',  # agy (Antigravity): detected, not read yet
+    "last-prompt.jsonl": b'{"type": "last-prompt", "lastPrompt": "x", "sessionId": "s"}\n',  # Claude Code, no message
+    "empty.jsonl": b'',
+    "blank.jsonl": b'\n  \n\n',
+    "unknown.jsonl": b'{"kind": "mystery", "value": 1}\n',  # no runtime matches
+}.items():
+    (DET / name).write_bytes(body)

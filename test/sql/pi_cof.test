@@ -1,0 +1,22 @@
+# name: test/sql/pi_cof.test
+# description: pi adapter: cof_doc_id equals the keys of cof's pi adapter
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# The expected keys come from congress-of-floaters c52b724, cof/adapters/pi.py iter_message_docs,
+# run once over this synthetic file with sid = its header id. No real log is read.
+query T
+SELECT list(DISTINCT replace(cof_doc_id, '01900000-0000-7000-8000-000000000001:', '') ORDER BY replace(cof_doc_id, '01900000-0000-7000-8000-000000000001:', ''))::VARCHAR
+FROM read_session_events('test/data/pi/proj/--fixture--/2026-01-01T00-00-00-000Z_01900000-0000-7000-8000-000000000001.jsonl') WHERE cof_doc_id IS NOT NULL;
+----
+[1176, 1610, 1610#tu0, 1610#tu1, 2979, 3473, 3962, 4197, 6293, 6486#tu0, 8719, 9361]
+
+# every key starts with the header id
+query I
+SELECT count(*) FROM read_session_events('test/data/pi/proj/--fixture--/2026-01-01T00-00-00-000Z_01900000-0000-7000-8000-000000000001.jsonl')
+WHERE cof_doc_id IS NOT NULL AND NOT starts_with(cof_doc_id, '01900000-0000-7000-8000-000000000001:');
+----
+0

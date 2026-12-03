@@ -1,0 +1,52 @@
+# name: test/sql/detect.test
+# description: runtime := 'auto' detects the runtime of each file: pi, then agy, then Claude Code; no match raises
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# a Claude Code file with no message record (it starts with last-prompt) is Claude Code, with 0 events
+query TT
+SELECT runtime, disposition FROM read_session_ledger('test/data/detect/last-prompt.jsonl');
+----
+claude-code	ignored
+
+query I
+SELECT count(*) FROM read_session_events('test/data/detect/last-prompt.jsonl');
+----
+0
+
+# an empty file and a blank-only file have no records: nothing to detect, 0 events, no error
+query I
+SELECT count(*) FROM read_session_events(['test/data/detect/empty.jsonl', 'test/data/detect/blank.jsonl']);
+----
+0
+
+query I
+SELECT count(*) FROM read_session_ledger(['test/data/detect/empty.jsonl', 'test/data/detect/blank.jsonl']);
+----
+0
+
+# agy is detected, not read yet
+query T
+SELECT DISTINCT runtime FROM read_session_ledger('test/data/detect/agy.jsonl');
+----
+agy
+
+statement error
+SELECT count(*) FROM read_session_events('test/data/detect/agy.jsonl');
+----
+quackie_stack: unsupported runtime agy
+
+# a file of unknown JSON matches no runtime: the error lists the runtimes
+statement error
+SELECT count(*) FROM read_session_events('test/data/detect/unknown.jsonl');
+----
+<REGEX>:.*quackie_stack: no runtime matches .*unknown.jsonl \(runtimes: claude-code, pi.*
+
+# an unknown runtime name raises, with the names it takes
+statement error
+SELECT count(*) FROM read_session_events('test/data/detect/last-prompt.jsonl', runtime := 'claude');
+----
+quackie_stack: unsupported runtime claude (runtimes: auto, claude-code, pi)

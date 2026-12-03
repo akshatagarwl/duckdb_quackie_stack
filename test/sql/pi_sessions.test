@@ -1,0 +1,20 @@
+# name: test/sql/pi_sessions.test
+# description: pi adapter: read_session_list gives the title, cwd and the fork parent
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+query TTTTTTTT
+SELECT right(session_id, 4), runtime, title, right(parent_session_id, 4), parent_call_id, agent_type, cwd, git_branch
+FROM read_session_list('test/data/pi/proj/**/*.jsonl') ORDER BY session_id;
+----
+0001	pi	Pi fixture session	NULL	NULL	NULL	/work/pi	NULL
+0002	pi	NULL	0001	NULL	fork	/work/pi	NULL
+
+query II
+SELECT unknown_records, invalid_records FROM read_session_list('test/data/pi/proj/**/*.jsonl') ORDER BY session_id;
+----
+2	0
+0	0

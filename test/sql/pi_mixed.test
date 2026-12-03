@@ -1,0 +1,41 @@
+# name: test/sql/pi_mixed.test
+# description: pi adapter: one call reads Claude Code and pi files together; each file keeps its own runtime
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = ['test/data/claude/proj/**/*.jsonl', 'test/data/pi/proj/**/*.jsonl'];
+
+statement ok
+CREATE TABLE m AS SELECT * FROM read_session_events(getvariable('p'));
+
+query TI
+SELECT runtime, count(DISTINCT filename) FROM m GROUP BY ALL ORDER BY ALL;
+----
+claude-code	3
+pi	2
+
+# the Claude Code rows are the rows of a Claude-Code-only read
+query I
+SELECT count(*) FROM (
+  (SELECT * EXCLUDE (runtime) FROM m WHERE runtime = 'claude-code'
+   EXCEPT ALL SELECT * EXCLUDE (runtime) FROM read_session_events('test/data/claude/proj/**/*.jsonl'))
+  UNION ALL
+  (SELECT * EXCLUDE (runtime) FROM read_session_events('test/data/claude/proj/**/*.jsonl')
+   EXCEPT ALL SELECT * EXCLUDE (runtime) FROM m WHERE runtime = 'claude-code'));
+----
+0
+
+# an explicit runtime that does not match a file raises: no file is skipped
+statement error
+SELECT count(*) FROM read_session_events(getvariable('p'), runtime := 'claude-code');
+----
+quackie_stack: unsupported runtime claude-code for the pi file
+
+statement error
+SELECT count(*) FROM read_session_events(getvariable('p'), runtime := 'pi');
+----
+quackie_stack: unsupported runtime pi for the claude-code file

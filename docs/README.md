@@ -1,7 +1,8 @@
 # quackie_stack
 
 quackie_stack is a DuckDB extension that reads agent session logs with SQL.
-Version 1 reads Claude Code logs only: one JSON object per line, in `.jsonl` files.
+It reads Claude Code and pi (pi-coding-agent) logs: one JSON object per line, in `.jsonl` files.
+One query can read files of both runtimes (see "Runtimes").
 Each function is a table macro that takes a path or a glob.
 
 The extension gives each log file four views:
@@ -103,7 +104,8 @@ Two cases give several events one key:
 - every other event: thinking parts, images, queued input, harness errors, system prompts and
   skill lists.
 
-Parameters: `runtime := 'auto'`. Only `'auto'` and `'claude-code'` are valid in version 1.
+Parameters: `runtime := 'auto'`. `'auto'` detects the runtime of each file (see "Runtimes").
+`'claude-code'` and `'pi'` require that runtime: a file of another runtime gives an error.
 
 ### read_session
 
@@ -194,9 +196,52 @@ disposition, record, filename, has_newline`.
 
 Parameters: as for `read_session_lines`.
 
+## Runtimes
+
+`read_session_ledger` detects the runtime of each file, in this order. The other functions use it.
+
+1. **pi**: line 1 is a `{"type": "session"}` header.
+2. **agy**: a record has `step_index` and `source`. agy is detected but not read yet:
+   `read_session_events` gives an error.
+3. **claude-code**: a record has `type`, `uuid` and `message`, or every record is one that the
+   Claude Code ledger names (for example, a file that holds only a `last-prompt` record).
+
+A file of JSON records that matches none gives an error that lists the runtimes.
+An empty file and a file of blank lines have no records, so they give no events and no error.
+
+### pi
+
+pi writes one file per session: `~/.pi/agent/sessions/--<path>--/<timestamp>_<session-id>.jsonl`.
+
+- `session_id` is the id in the header, not the file stem.
+- One event per part of a `message` entry (`user`, `assistant`, `toolResult`), and per part of a
+  `custom_message` (actor `harness`, opens a run).
+- A user message of only `<cof-say>` blocks is from a peer and opens a run. Other user text opens
+  a turn. A user message with no text (an image only) opens nothing.
+- A `system` message gives one `system_prompt` event: its content, then each section as
+  `## <name>`, in file order. A section set to `null` shows `(removed)`. The `skills` section gives
+  one `skill_list` event, with one `- name: description` line per skill.
+- An assistant message that stops with `error` or `aborted` gives an `error` event (actor
+  `harness`), after its parts.
+- A `bashExecution` (a user `!` command) gives a `tool_call` by the user and its `tool_result`.
+- `compaction` gives a `compaction` event. `branch_summary` gives a `message` from the harness.
+- Tokens come from the `usage` of each assistant message. `usage` entries, and the usage of
+  compactions, branch summaries and tool results, give no token columns.
+- `cof_doc_id` follows cof's pi adapter: the prefix is the header id; a message with no text uses
+  its thinking; `#tu<k>` counts tool calls only; a tool result has no key.
+- The file is read in line order. Branches (`parentId`) are not followed: `parent_source_id`
+  keeps `parentId`, so you can rebuild the tree in SQL. `context_edit` entries are ignored.
+- In `read_session_list`, `title` is the latest `session_info` name. A fork (a header with
+  `parentSession`) has `parent_session_id` set and `agent_type = 'fork'`.
+
+### Internal macros
+
+`quackie_stack_ev_claude_code` and `quackie_stack_ev_pi` are internal. Each turns one runtime's
+records into event rows, before `read_session_events` numbers them. DuckDB has no private macros,
+so you can call them, but their columns can change in any version.
+
 ## Limits
 
-- **Claude Code only.** Version 1 reads Claude Code logs. Other runtimes give an error.
 - **Valid UTF-8 only.** All functions read files through `read_text`. One file that is not valid
   UTF-8 (for example, a write cut inside a multi-byte character) makes the whole query fail:
   `read_text: could not read content of file ... as valid UTF-8`.

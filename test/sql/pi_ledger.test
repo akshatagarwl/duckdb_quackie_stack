@@ -1,0 +1,36 @@
+# name: test/sql/pi_ledger.test
+# description: pi adapter: every pi record has a disposition; only the two unknown records are unknown
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+CREATE TABLE r AS SELECT * FROM read_session_ledger('test/data/pi/proj/**/*.jsonl');
+
+query TTTI
+SELECT runtime, record_type, record_subtype, count(*) FROM r WHERE disposition = 'unknown' GROUP BY ALL ORDER BY ALL;
+----
+pi	future_entry	NULL	1
+pi	message	futureRole	1
+
+query TI
+SELECT disposition, count(*) FROM r WHERE filename LIKE '%000000000001.jsonl' GROUP BY ALL ORDER BY ALL;
+----
+emitted	21
+ignored	8
+unknown	2
+
+# every record that gives an event is emitted
+query I
+SELECT count(*) FROM read_session_events('test/data/pi/proj/**/*.jsonl') e
+JOIN r ON r.filename = e.filename AND r.source_seq = e.source_seq WHERE r.disposition <> 'emitted';
+----
+0
+
+query TTT
+SELECT source_id, record_subtype, disposition FROM r WHERE filename LIKE '%000000000001.jsonl' AND source_seq IN (8, 19) ORDER BY source_seq;
+----
+e0000007	toolResult	emitted
+e0000012	cache_warm	ignored
