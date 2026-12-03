@@ -10,7 +10,7 @@ statement ok
 SET VARIABLE p = 'test/data/claude/proj/**/*.jsonl';
 
 query TTTT
-SELECT right(session_id, 8), right(parent_session_id, 8), parent_call_id, title FROM list_sessions(getvariable('p')) ORDER BY ALL;
+SELECT right(session_id, 8), right(parent_session_id, 8), parent_call_id, title FROM read_session_list(getvariable('p')) ORDER BY ALL;
 ----
 55555555	NULL	NULL	Fixture session
 agent-a1	55555555	toolu_agent	Count files
@@ -18,7 +18,7 @@ agent-a3	agent-a1	toolu_s2	Nested check
 
 # parent_call_id is the id of the parent's Agent call
 query II
-SELECT s.session_id IS NOT NULL, count(*) FROM list_sessions(getvariable('p')) s JOIN read_session_events(getvariable('p')) c ON c.session_id = s.parent_session_id AND c.call_id = s.parent_call_id AND c.kind = 'tool_call' AND c.tool = 'Agent' GROUP BY ALL;
+SELECT s.session_id IS NOT NULL, count(*) FROM read_session_list(getvariable('p')) s JOIN read_session_events(getvariable('p')) c ON c.session_id = s.parent_session_id AND c.call_id = s.parent_call_id AND c.kind = 'tool_call' AND c.tool = 'Agent' GROUP BY ALL;
 ----
 true	2
 
@@ -36,19 +36,19 @@ SELECT count(DISTINCT filename) FROM read_session_events(getvariable('p'), subag
 1
 
 query I
-SELECT count(*) FROM list_sessions(getvariable('p'), subagents := false);
+SELECT count(*) FROM read_session_list(getvariable('p'), subagents := false);
 ----
 1
 
 # a single literal file with no meta file beside it reads without error
 query I
-SELECT count(*) FROM list_sessions('test/data/claude/proj/11111111-2222-3333-4444-555555555555.jsonl') WHERE parent_session_id IS NULL;
+SELECT count(*) FROM read_session_list('test/data/claude/proj/11111111-2222-3333-4444-555555555555.jsonl') WHERE parent_session_id IS NULL;
 ----
 1
 
 # a glob of sub-agent files alone still links to the parent call; the journal is not a document
 query TT
-SELECT right(session_id, 8), parent_call_id FROM list_sessions('test/data/claude/proj/*/subagents/**/*.jsonl') ORDER BY ALL;
+SELECT right(session_id, 8), parent_call_id FROM read_session_list('test/data/claude/proj/*/subagents/**/*.jsonl') ORDER BY ALL;
 ----
 agent-a1	toolu_agent
 agent-a3	toolu_s2

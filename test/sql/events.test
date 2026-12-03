@@ -98,7 +98,7 @@ SELECT source_seq, call_id, format FROM par WHERE kind = 'tool_result' AND sourc
 
 # acceptance 6: unknown record types are counted and not emitted
 query TII
-SELECT right(session_id, 8), unknown_records, invalid_records FROM list_sessions(getvariable('p')) ORDER BY ALL;
+SELECT right(session_id, 8), unknown_records, invalid_records FROM read_session_list(getvariable('p')) ORDER BY ALL;
 ----
 55555555	2	1
 agent-a1	0	0
@@ -116,7 +116,7 @@ SELECT count(*) FROM e JOIN chatlog_records(getvariable('p')) r ON r.filename = 
 0
 
 query TTTTT
-SELECT title, runtime, cwd, git_branch, started_at < ended_at FROM list_sessions(getvariable('p')) WHERE session_id = '11111111-2222-3333-4444-555555555555';
+SELECT title, runtime, cwd, git_branch, started_at < ended_at FROM read_session_list(getvariable('p')) WHERE session_id = '11111111-2222-3333-4444-555555555555';
 ----
 Fixture session	claude-code	/work/proj	main	true
 

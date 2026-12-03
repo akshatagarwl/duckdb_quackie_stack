@@ -8,8 +8,8 @@
 //   chatlog_lines        one row per log line, with the byte offset of the line
 //   chatlog_records      internal: the same lines with a disposition (the ledger)
 //   read_session_events  the event table: one row per message part
-//   list_sessions        one row per document (a session or a sub-agent)
-//   read_session         duck_blocks, built from events (and list_sessions)
+//   read_session_list    one row per document (a session or a sub-agent)
+//   read_session         duck_blocks, built from events (and read_session_list)
 //
 // read_session needs the markdown and duck_block_utils extensions. The others need only json.
 // A macro parameter replaces an unqualified column of the same name, so columns named
@@ -310,7 +310,7 @@ WITH e AS MATERIALIZED (
     FROM read_session_events(src, runtime := runtime, subagents := subagents) x
 ), sess AS (
     SELECT y.* EXCLUDE (filename), y.filename AS fn
-    FROM list_sessions(src, subagents := subagents) y
+    FROM read_session_list(src, subagents := subagents) y
     WHERE y.filename IN (SELECT e.fn FROM e)
 ), opener AS (
     SELECT fn, turn, min(source_seq) AS source_seq FROM e WHERE trigger = 'turn' AND turn IS NOT NULL GROUP BY fn, turn
@@ -509,7 +509,7 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
      {"src", nullptr},
      {{"runtime", "'auto'"}, {"subagents", "true"}, {nullptr, nullptr}},
      EVENTS_SQL},
-    {DEFAULT_SCHEMA, "list_sessions", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, SESSIONS_SQL},
+    {DEFAULT_SCHEMA, "read_session_list", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, SESSIONS_SQL},
     {DEFAULT_SCHEMA,
      "read_session",
      {"src", nullptr},
