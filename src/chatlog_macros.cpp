@@ -48,7 +48,9 @@ WITH files AS (
 SELECT fn AS filename,
        CASE WHEN is_sub THEN root_id || '/' || parse_filename(fn, true) ELSE parse_filename(fn, true) END AS session_id,
        source_seq::BIGINT AS source_seq, source_offset, line_text,
-       CASE WHEN json_type(jj) = 'OBJECT' THEN jj END AS j
+       CASE WHEN json_type(jj) = 'OBJECT' THEN jj END AS j,
+       -- only the last piece of a file lacks its \n: a line has its \n when another piece follows it
+       source_seq < nl AS has_newline
 FROM named
 )SQL";
 
@@ -89,18 +91,15 @@ SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.
              'session-owner', 'started', 'summary', 'system', 'tools-used') THEN 'ignored'
          ELSE 'unknown'
        END AS disposition,
-       t.line_text AS record, t.filename
+       t.line_text AS record, t.filename, t.has_newline
 FROM typed t
 )SQL";
 
 // every line of every file, verbatim: the records plus has_newline rebuild each file byte for byte
 static const char *RAW_RECORDS_SQL = R"SQL(
 SELECT r.filename, r.session_id, r.source_seq, r.source_offset, r.record, r.record_type, r.record_subtype,
-       r.disposition,
-       -- only the last line of a file can lack its \n
-       r.source_offset + strlen(r.record) < f.size AS has_newline
+       r.disposition, r.has_newline
 FROM read_session_ledger(src, subagents := subagents, keep_blank := true, all_files := true) r
-JOIN (SELECT t.filename AS fn, t.size FROM read_text(src) t) f ON f.fn = r.filename
 ORDER BY r.filename, r.source_seq
 )SQL";
 
