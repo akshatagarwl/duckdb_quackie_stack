@@ -2,9 +2,8 @@
 # This workflow calls the main distribution pipeline from DuckDB to build, test and (optionally) release the extension
 #
 name: Main Extension Distribution Pipeline
+# manual until the repo is public (lead default 2026-12-02)
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 concurrency:

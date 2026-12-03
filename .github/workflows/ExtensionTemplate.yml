@@ -3,7 +3,8 @@
 #     this workflow will be removed when scripts/bootstrap-template.py is run
 #
 name: Extension Template
-on: [push, pull_request,repository_dispatch]
+# manual until the repo is public (lead default 2026-12-02)
+on: workflow_dispatch
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' || github.sha }}
   cancel-in-progress: true
