@@ -85,7 +85,7 @@ SELECT list(attributes['source_seq']::INT ORDER BY element_order)::VARCHAR FROM 
 
 # the ledger: the mapped records are emitted, the rest of the hook and system records ignored, none unknown
 query IT
-SELECT source_seq, disposition FROM chatlog_records(getvariable('p')) ORDER BY source_seq;
+SELECT source_seq, disposition FROM read_session_ledger(getvariable('p')) ORDER BY source_seq;
 ----
 1	emitted
 2	emitted

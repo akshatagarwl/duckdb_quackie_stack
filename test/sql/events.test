@@ -105,13 +105,13 @@ agent-a1	0	0
 agent-a3	0	0
 
 query TT
-SELECT record_type, record_subtype FROM chatlog_records(getvariable('p')) WHERE disposition = 'unknown' ORDER BY ALL;
+SELECT record_type, record_subtype FROM read_session_ledger(getvariable('p')) WHERE disposition = 'unknown' ORDER BY ALL;
 ----
 attachment	brand_new_attachment
 mystery-record	NULL
 
 query I
-SELECT count(*) FROM e JOIN chatlog_records(getvariable('p')) r ON r.filename = e.filename AND r.source_seq = e.source_seq WHERE r.disposition <> 'emitted';
+SELECT count(*) FROM e JOIN read_session_ledger(getvariable('p')) r ON r.filename = e.filename AND r.source_seq = e.source_seq WHERE r.disposition <> 'emitted';
 ----
 0
 
@@ -123,4 +123,4 @@ Fixture session	claude-code	/work/proj	main	true
 statement error
 SELECT * FROM read_session_events(getvariable('p'), runtime := 'pi');
 ----
-unsupported runtime pi
+quackie_stack: unsupported runtime pi

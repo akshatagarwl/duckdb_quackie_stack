@@ -5,12 +5,12 @@
 
 // The reader is SQL. Each macro is one SELECT:
 //
-//   chatlog_lines        one row per log line, with the byte offset of the line
-//   chatlog_records      internal: the same lines with a disposition (the ledger)
-//   read_session_records every line of every file, verbatim, with its disposition and terminator
-//   read_session_events  the event table: one row per message part
-//   read_session_list    one row per document (a session or a sub-agent)
-//   read_session         duck_blocks, built from events (and read_session_list)
+//   read_session_lines    one row per log line, with the byte offset of the line
+//   read_session_ledger   the same lines with a disposition (the ledger)
+//   read_session_records  every line of every file, verbatim, with its disposition and terminator
+//   read_session_events   the event table: one row per message part
+//   read_session_list     one row per document (a session or a sub-agent)
+//   read_session          duck_blocks, built from events (and read_session_list)
 //
 // read_session needs the markdown and duck_block_utils extensions. The others need only json.
 // A macro parameter replaces an unqualified column of the same name, so columns named
@@ -57,7 +57,7 @@ WITH typed AS (
     SELECT l.*, l.j ->> '$.type' AS record_type,
            CASE l.j ->> '$.type' WHEN 'attachment' THEN l.j ->> '$.attachment.type'
                                  WHEN 'system' THEN l.j ->> '$.subtype' END AS record_subtype
-    FROM chatlog_lines(src, subagents := subagents, keep_blank := keep_blank, all_files := all_files) l
+    FROM read_session_lines(src, subagents := subagents, keep_blank := keep_blank, all_files := all_files) l
 )
 SELECT t.session_id, 'claude-code' AS runtime, t.source_seq, t.source_offset, t.j ->> '$.uuid' AS source_id,
        t.record_type, t.record_subtype,
@@ -99,7 +99,7 @@ SELECT r.filename, r.session_id, r.source_seq, r.source_offset, r.record, r.reco
        r.disposition,
        -- only the last line of a file can lack its \n
        r.source_offset + strlen(r.record) < f.size AS has_newline
-FROM chatlog_records(src, subagents := subagents, keep_blank := true, all_files := true) r
+FROM read_session_ledger(src, subagents := subagents, keep_blank := true, all_files := true) r
 JOIN (SELECT t.filename AS fn, t.size FROM read_text(src) t) f ON f.fn = r.filename
 ORDER BY r.filename, r.source_seq
 )SQL";
@@ -109,11 +109,11 @@ WITH ln AS MATERIALIZED (
     SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.source_offset, l.j,
            l.j ->> '$.type' AS rtype, l.j ->> '$.attachment.type' AS atype,
            parse_filename(l.filename, true) AS stem
-    FROM chatlog_lines(src, subagents := subagents) l
+    FROM read_session_lines(src, subagents := subagents) l
     WHERE (l.j ->> '$.type' IN ('user', 'assistant', 'attachment')
            OR (l.j ->> '$.type' = 'system' AND l.j ->> '$.subtype' IN ('model_refusal_fallback', 'model_refusal_no_fallback')))
       AND CASE WHEN runtime IN ('auto', 'claude-code') THEN true
-               ELSE error('chatlog: unsupported runtime ' || runtime || ' (v1 reads claude-code)') END
+               ELSE error('quackie_stack: unsupported runtime ' || runtime || ' (v1 reads claude-code)') END
 ), msg AS (
     SELECT *,
            CASE json_type(j, '$.message.content')
@@ -316,7 +316,7 @@ ORDER BY f.fn, f.seq
 
 static const char *SESSIONS_SQL = R"SQL(
 WITH rl AS MATERIALIZED (
-    SELECT * FROM chatlog_records(src, subagents := subagents)
+    SELECT * FROM read_session_ledger(src, subagents := subagents)
 ), r AS (
     SELECT rl.filename AS fn, rl.session_id AS sid, rl.source_seq, rl.disposition, rl.record_type,
            CASE WHEN rl.disposition <> 'invalid' THEN rl.record::JSON END AS j
@@ -559,12 +559,12 @@ ORDER BY ALL
 
 static const DefaultTableMacro CHATLOG_MACROS[] = {
     {DEFAULT_SCHEMA,
-     "chatlog_lines",
+     "read_session_lines",
      {"src", nullptr},
      {{"subagents", "true"}, {"keep_blank", "false"}, {"all_files", "false"}, {nullptr, nullptr}},
      LINES_SQL},
     {DEFAULT_SCHEMA,
-     "chatlog_records",
+     "read_session_ledger",
      {"src", nullptr},
      {{"subagents", "true"}, {"keep_blank", "false"}, {"all_files", "false"}, {nullptr, nullptr}},
      RECORDS_SQL},

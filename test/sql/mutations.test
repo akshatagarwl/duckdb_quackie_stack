@@ -57,7 +57,7 @@ system_prompt	startup
 # Every one of these source records has type user or attachment; only the human-origin ones are the user.
 query TTT
 SELECT b.attributes['speaker'], l.j ->> '$.type', coalesce(l.j ->> '$.origin.kind', l.j ->> '$.attachment.origin.kind')
-FROM b JOIN chatlog_lines(getvariable('p')) l ON l.filename = b.filename AND l.source_seq = b.attributes['source_seq']::BIGINT
+FROM b JOIN read_session_lines(getvariable('p')) l ON l.filename = b.filename AND l.source_seq = b.attributes['source_seq']::BIGINT
 WHERE b.element_type = 'blockquote' AND b.attributes['event'] = 'message' AND contains(b.filename, '55555555.jsonl')
 ORDER BY b.element_order;
 ----
