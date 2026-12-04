@@ -17,11 +17,33 @@ LOAD sqlite;
 statement ok
 SET VARIABLE db = 'test/data/opencode/opencode.db';
 
-# the control: the fixture holds the marker in columns that the reader does not select
-query I
-SELECT count(*) FROM sqlite_scan(getvariable('db'), 'session') WHERE share_url LIKE 'FENCE-MARKER%';
+# the control: the fixture holds a marker in every session and project column that the reader does not
+# select (a text in a numeric column too, so all columns read as VARCHAR here), and in every fenced table
+statement ok
+SET sqlite_all_varchar = true;
+
+query III
+SELECT tbl, count(DISTINCT col), string_agg(DISTINCT col, ',' ORDER BY col)
+FROM (SELECT 'session' AS tbl, name AS col, value FROM (UNPIVOT (FROM sqlite_scan(getvariable('db'), 'session')) ON COLUMNS(*))
+      UNION ALL
+      SELECT 'project', name, value FROM (UNPIVOT (FROM sqlite_scan(getvariable('db'), 'project')) ON COLUMNS(*)))
+WHERE value = 'FENCE-MARKER-' || col
+GROUP BY tbl ORDER BY tbl;
 ----
-2
+project	8	commands,icon_color,icon_url,icon_url_override,sandboxes,time_initialized,time_updated,vcs
+session	19	cost,metadata,model,path,permission,revert,share_url,slug,summary_additions,summary_deletions,summary_diffs,summary_files,time_compacting,tokens_cache_read,tokens_cache_write,tokens_input,tokens_output,tokens_reasoning,workspace_id
+
+query IIIII
+SELECT (SELECT count(*) FROM sqlite_scan(getvariable('db'), 'account') t WHERE contains(t::VARCHAR, 'FENCE-MARKER-account')),
+       (SELECT count(*) FROM sqlite_scan(getvariable('db'), 'control_account') t WHERE contains(t::VARCHAR, 'FENCE-MARKER-control_account')),
+       (SELECT count(*) FROM sqlite_scan(getvariable('db'), 'credential') t WHERE contains(t::VARCHAR, 'FENCE-MARKER-credential')),
+       (SELECT count(*) FROM sqlite_scan(getvariable('db'), 'session_share') t WHERE contains(t::VARCHAR, 'FENCE-MARKER-session_share')),
+       (SELECT count(*) FROM sqlite_scan(getvariable('db'), 'session_message') t WHERE contains(t::VARCHAR, 'FENCE-MARKER-session_message'));
+----
+1	1	1	1	1
+
+statement ok
+RESET sqlite_all_varchar;
 
 # every output column of every entry, as one text per row (a struct cast names every column)
 query IIIII

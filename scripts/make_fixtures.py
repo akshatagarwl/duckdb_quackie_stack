@@ -427,8 +427,9 @@ CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT, url TEXT, access_token TE
 CREATE TABLE control_account (id TEXT PRIMARY KEY, email TEXT, url TEXT, access_token TEXT);
 CREATE TABLE credential (id TEXT PRIMARY KEY, provider TEXT, type TEXT, key TEXT, value TEXT);
 CREATE TABLE session_share (session_id TEXT PRIMARY KEY, id TEXT, secret TEXT, url TEXT);
+CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, data TEXT);
 """)
-for tbl in ("account", "control_account", "credential", "session_share"):
+for tbl in ("account", "control_account", "credential", "session_share", "session_message"):
     cols = [r[0] for r in db.execute(f"SELECT name FROM pragma_table_info('{tbl}')")]
     db.execute(f"INSERT INTO {tbl} VALUES ({', '.join('?' for _ in cols)})", [f"FENCE-MARKER-{tbl}"] * len(cols))
 db.execute("INSERT INTO project VALUES ('proj_1', '/x/proj', 'git', 'proj', NULL, NULL, NULL, ?, ?, NULL, '[]', NULL)",
@@ -510,5 +511,13 @@ oc_msg(S1, oc_asst(m, (5, 3, 0, 0, 0)), [
 oc_session(S2, "Child session", parent=S1, n=1)
 m = oc_msg(S2, oc_user(), [oc_text("Count files")])
 oc_msg(S2, oc_asst(m, (3, 2, 0, 0, 0)), [oc_text("2 files")])
+# every session and project column that quackie_stack_opencode_records does not read holds a marker, text in
+# a numeric column too (sqlite keeps it), so test/sql/opencode_fence.test fails if an entry selects one
+OC_READ = {"session": {"id", "project_id", "parent_id", "directory", "title", "version", "agent", "time_created",
+                       "time_updated", "time_archived"},
+           "project": {"id", "worktree", "name", "time_created"}}
+for tbl, read in OC_READ.items():
+    cols = [r[0] for r in db.execute(f"SELECT name FROM pragma_table_info('{tbl}')") if r[0] not in read]
+    db.execute(f"UPDATE {tbl} SET {', '.join(f'{c} = ?' for c in cols)}", [f"FENCE-MARKER-{c}" for c in cols])
 db.commit()
 db.close()
