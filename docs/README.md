@@ -346,8 +346,11 @@ A database in a glob of `read_session_events` still fails with the UTF-8 error o
   `-wal` and `-shm` files read-write, as every WAL reader does (measured with strace). On a synthetic
   WAL database, a writer that committed every 20 ms while reads ran back to back saw no error and no
   wait (commit p50 0.7 ms, max 24 ms), and its WAL stayed bounded (4.3 MB, against 4.1 MB with no
-  reader). Each read holds its snapshot only while it runs (under 1 s there): a read of a much larger
-  database holds it longer, and the WAL can grow until it ends (not measured).
+  reader). Each read holds its snapshots only while it runs (under 1 s there): a read of a much larger
+  database holds them longer, and the WAL can grow until it ends (not measured).
+- **A live read is not one snapshot.** Each table is scanned in its own read transaction, so a read of
+  an active session can show a part whose message is not there yet, or drop that part from the events.
+  A re-read heals it; a closed session is not affected.
 
 ### Internal macros
 
