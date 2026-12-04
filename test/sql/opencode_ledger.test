@@ -1,0 +1,58 @@
+# name: test/sql/opencode_ledger.test
+# description: opencode adapter: every row of the four read tables has a disposition; only the future part type is unknown
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# opencode is read live from its sqlite database: the test installs the core sqlite extension, so CI runs
+# this file too (no require, so it cannot skip)
+statement ok
+INSTALL sqlite;
+
+statement ok
+LOAD sqlite;
+
+statement ok
+SET VARIABLE db = 'test/data/opencode/opencode.db';
+
+query TTTI
+SELECT session_id, record_type, disposition, count(*) FROM read_opencode_ledger(getvariable('db'))
+WHERE session_id = 'ses_0001' GROUP BY ALL ORDER BY ALL;
+----
+ses_0001	message	emitted	2
+ses_0001	message	ignored	9
+ses_0001	part	emitted	17
+ses_0001	part	ignored	5
+ses_0001	part	invalid	1
+ses_0001	part	unknown	1
+ses_0001	project	ignored	1
+ses_0001	session	ignored	1
+
+query TTT
+SELECT source_id, record_subtype, runtime FROM read_opencode_ledger(getvariable('db')) WHERE disposition = 'unknown';
+----
+prt_0022	future_type	opencode
+
+query ITTT
+SELECT source_seq, source_id, record_type, record_subtype FROM read_opencode_ledger(getvariable('db'))
+WHERE session_id = 'ses_0001' AND source_seq <= 6 ORDER BY source_seq;
+----
+1	ses_0001	session	NULL
+2	proj_1	project	NULL
+3	msg_0001	message	user
+4	prt_0001	part	text
+5	prt_0002	part	agent
+6	msg_0002	message	assistant
+
+# the record is one JSON object per row; an invalid part keeps its text as a string
+query T
+SELECT record::JSON ->> '$.data' FROM read_opencode_ledger(getvariable('db')) WHERE disposition = 'invalid';
+----
+not json
+
+query I
+SELECT count(DISTINCT session_id) FROM read_opencode_ledger(getvariable('db'), subagents := false);
+----
+1

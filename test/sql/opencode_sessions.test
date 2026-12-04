@@ -1,0 +1,31 @@
+# name: test/sql/opencode_sessions.test
+# description: opencode adapter: read_opencode_list takes title, cwd, parent and times from the session row
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# opencode is read live from its sqlite database: the test installs the core sqlite extension, so CI runs
+# this file too (no require, so it cannot skip)
+statement ok
+INSTALL sqlite;
+
+statement ok
+LOAD sqlite;
+
+statement ok
+SET VARIABLE db = 'test/data/opencode/opencode.db';
+
+query TTTTTTTTTTII
+SELECT session_id, runtime, title, parent_session_id, parent_call_id, agent_type, started_at, ended_at, cwd, git_branch,
+       unknown_records, invalid_records
+FROM read_opencode_list(getvariable('db')) ORDER BY session_id;
+----
+ses_0001	opencode	Opencode fixture session	NULL	NULL	NULL	2026-01-01T00:00:00.000Z	2026-01-01T00:01:00.000Z	/x/proj/sub	NULL	1	1
+ses_0002	opencode	Child session	ses_0001	NULL	build	2026-01-01T00:01:40.000Z	2026-01-01T00:02:40.000Z	/x/proj/sub	NULL	0	0
+
+query T
+SELECT filename FROM read_opencode_list(getvariable('db'), subagents := false);
+----
+test/data/opencode/opencode.db#ses_0001

@@ -1,0 +1,58 @@
+# name: test/sql/opencode_blocks.test
+# description: opencode adapter: read_opencode_session builds the duck_blocks of read_session from the database
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# opencode is read live from its sqlite database: the test installs the core sqlite extension, so CI runs
+# this file too (no require, so it cannot skip)
+statement ok
+INSTALL sqlite;
+
+statement ok
+LOAD sqlite;
+
+statement ok
+SET VARIABLE db = 'test/data/opencode/opencode.db';
+
+statement ok
+INSTALL markdown FROM community;
+
+statement ok
+LOAD markdown;
+
+statement ok
+INSTALL duck_block_utils FROM community;
+
+statement ok
+LOAD duck_block_utils;
+
+statement ok
+CREATE TABLE b AS SELECT * FROM read_opencode_session(getvariable('db'));
+
+# one document per session, with its title and runtime
+query TTT
+SELECT filename, attributes['runtime'], attributes['title'] FROM b WHERE element_type = 'document' ORDER BY ALL;
+----
+test/data/opencode/opencode.db#ses_0001	opencode	Opencode fixture session
+test/data/opencode/opencode.db#ses_0002	opencode	Child session
+
+# the paired tool results sit under their calls; the running call has no result
+query I
+SELECT count(*) FROM b WHERE element_type = 'code' AND attributes['event'] = 'tool_result';
+----
+2
+
+# two turns in ses_0001, one in ses_0002
+query TI
+SELECT filename, count(*) FROM b WHERE attributes['role'] = 'turn' GROUP BY ALL ORDER BY ALL;
+----
+test/data/opencode/opencode.db#ses_0001	2
+test/data/opencode/opencode.db#ses_0002	1
+
+query I
+SELECT count(*) FROM read_opencode_session(getvariable('db'), subagents := false) WHERE element_type = 'document';
+----
+1

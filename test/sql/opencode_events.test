@@ -1,0 +1,148 @@
+# name: test/sql/opencode_events.test
+# description: opencode adapter: one event per part, runtime and session id, turns and runs, usage, tool pairs, errors
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# opencode is read live from its sqlite database: the test installs the core sqlite extension, so CI runs
+# this file too (no require, so it cannot skip)
+statement ok
+INSTALL sqlite;
+
+statement ok
+LOAD sqlite;
+
+statement ok
+SET VARIABLE db = 'test/data/opencode/opencode.db';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_opencode_events(getvariable('db'));
+
+# counted by hand from scripts/make_fixtures.py: ses_0001 gives 21 events, ses_0002 gives 2
+query TII
+SELECT session_id, count(*), count(DISTINCT doc_id) FROM e GROUP BY ALL ORDER BY 1;
+----
+ses_0001	21	21
+ses_0002	2	2
+
+query TI
+SELECT kind, count(*) FROM e WHERE session_id = 'ses_0001' GROUP BY kind ORDER BY kind;
+----
+compaction	1
+error	2
+message	10
+system_prompt	1
+thinking	1
+tool_call	4
+tool_result	2
+
+# every row: runtime opencode; filename is the database and the session
+query TT
+SELECT DISTINCT runtime, filename FROM e WHERE session_id = 'ses_0001';
+----
+opencode	test/data/opencode/opencode.db#ses_0001
+
+# source_seq is the record order in the session; source_offset has no meaning for a row
+query II
+SELECT count(*) FILTER (source_offset IS NOT NULL), max(source_seq) FROM e WHERE session_id = 'ses_0001';
+----
+0	36
+
+# turns: the two user requests; runs: the peer and the subtask in turn 1, the synthetic text in turn 2.
+# The system prompt (msg_0010 has system) is a startup event: no turn, no run
+query IIITTTT
+SELECT seq, turn, run, trigger, actor, kind, left(coalesce(content, ''), 20) FROM e WHERE session_id = 'ses_0001' ORDER BY seq;
+----
+1	1	0	turn	user	message	Hello **world** 🦆
+2	1	0	NULL	agent	thinking	Thinking about it
+3	1	0	NULL	agent	message	I will read the file
+4	1	0	NULL	agent	tool_call	(empty)
+5	1	0	NULL	tool	tool_result	1: hello
+6	1	0	NULL	agent	tool_call	(empty)
+7	1	0	NULL	tool	tool_result	exit 1
+8	1	1	run	peer	message	<cof-say as="cli" fr
+9	1	2	run	user	tool_call	(empty)
+10	1	2	NULL	agent	tool_call	(empty)
+11	1	2	NULL	harness	error	synthetic overload
+12	1	2	NULL	agent	message	partial
+13	1	2	NULL	harness	error	The operation was ab
+14	2	0	turn	user	message	Second request
+15	2	0	NULL	user	message	shot.png
+16	2	0	NULL	user	message	ignored note
+17	2	0	NULL	harness	compaction	(empty)
+18	2	0	NULL	agent	message	Summary: files liste
+19	NULL	NULL	NULL	harness	system_prompt	Extra system text
+20	2	1	run	harness	message	Continue if you have
+21	2	1	NULL	agent	message	Done.
+
+# ids: source_id is the part id (the message id for a message-level event); parent_source_id the message id
+query TTTI
+SELECT source_id, parent_source_id, ts, source_part FROM e WHERE session_id = 'ses_0001' AND seq IN (1, 5, 13, 19) ORDER BY seq;
+----
+prt_0001	msg_0001	2026-01-01T00:00:01.100Z	0
+prt_0006	msg_0002	2026-01-01T00:00:02.100Z	1
+msg_0006	msg_0004	2026-01-01T00:00:06.000Z	999
+msg_0010	NULL	2026-01-01T00:00:10.000Z	0
+
+# usage: on the first event of each assistant message only, from message.tokens; model is provider/model
+query ITIIII
+SELECT seq, model, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write FROM e
+WHERE session_id = 'ses_0001' AND model IS NOT NULL ORDER BY seq;
+----
+2	prov-o/model-o	100	20	300	40
+10	prov-o/model-o	10	2	0	0
+12	prov-o/model-o	1	1	0	0
+18	prov-o/model-o	50	10	0	0
+21	prov-o/model-o	5	3	0	0
+
+# reasoning tokens, cost and the summary flag go to data of the first event of the message
+query TTT
+SELECT data::JSON ->> '$.record.tokens_reasoning', data::JSON ->> '$.record.cost', data::JSON ->> '$.record.summary'
+FROM e WHERE session_id = 'ses_0001' AND seq IN (2, 18) ORDER BY seq;
+----
+5	0.01	NULL
+0	0.01	true
+
+# a tool part gives a call and, when it completed or failed, a result with the same callID and tool;
+# the running call has none
+query TTTTT
+SELECT c.call_id, c.tool, r.tool, c.data::JSON ->> '$.input', r.data::JSON ->> '$.is_error'
+FROM e c LEFT JOIN e r ON r.kind = 'tool_result' AND r.call_id = c.call_id
+WHERE c.kind = 'tool_call' AND c.session_id = 'ses_0001' ORDER BY c.seq;
+----
+call_1	read	read	{"filePath":"/x/a.txt"}	false
+call_2	bash	bash	{"command":"false"}	true
+prt_0010	subtask	NULL	{"prompt":"Count files","description":"count","agent":"general","command":null}	NULL
+call_3	bash	NULL	{"command":"sleep 9"}	NULL
+
+# errors: the retry and the aborted message; the failed tool gives no error event (data.is_error)
+query TTT
+SELECT source_id, data::JSON ->> '$.error_name', data::JSON ->> '$.attempt' FROM e WHERE kind = 'error' ORDER BY seq;
+----
+prt_0012	APIError	1
+msg_0006	MessageAbortedError	NULL
+
+# a file part: the filename, not the data: url; an ignored text part is emitted with data.ignored
+query TT
+SELECT data::JSON ->> '$.mime', data::JSON ->> '$.url_kind' FROM e WHERE seq = 15 AND session_id = 'ses_0001';
+----
+image/png	data
+
+query T
+SELECT data::JSON ->> '$.ignored' FROM e WHERE seq = 16 AND session_id = 'ses_0001';
+----
+true
+
+# cof indexes no opencode content
+query I
+SELECT count(*) FROM e WHERE cof_doc_id IS NOT NULL;
+----
+0
+
+# subagents := false drops the child session
+query T
+SELECT DISTINCT session_id FROM read_opencode_events(getvariable('db'), subagents := false);
+----
+ses_0001

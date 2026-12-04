@@ -1,0 +1,43 @@
+# name: test/sql/opencode_fence.test
+# description: opencode adapter: no entry returns a value of a fenced table or of an unread session column
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# opencode is read live from its sqlite database: the test installs the core sqlite extension, so CI runs
+# this file too (no require, so it cannot skip)
+statement ok
+INSTALL sqlite;
+
+statement ok
+LOAD sqlite;
+
+statement ok
+SET VARIABLE db = 'test/data/opencode/opencode.db';
+
+# the control: the fixture holds the marker in columns that the reader does not select
+query I
+SELECT count(*) FROM sqlite_scan(getvariable('db'), 'session') WHERE share_url LIKE 'FENCE-MARKER%';
+----
+2
+
+# every output column of every entry, as one text per row (a struct cast names every column)
+query IIIII
+SELECT (SELECT count(*) FROM quackie_stack_opencode_records(getvariable('db')) t WHERE contains(t::VARCHAR, 'FENCE-MARKER')),
+       (SELECT count(*) FROM read_opencode_ledger(getvariable('db')) t WHERE contains(t::VARCHAR, 'FENCE-MARKER')),
+       (SELECT count(*) FROM read_opencode_events(getvariable('db')) t WHERE contains(t::VARCHAR, 'FENCE-MARKER')),
+       (SELECT count(*) FROM read_opencode_list(getvariable('db')) t WHERE contains(t::VARCHAR, 'FENCE-MARKER')),
+       (SELECT count(*) FROM quackie_stack_opencode_records(getvariable('db')));
+----
+0	0	0	0	43
+
+# the fenced macro names only the four read tables, no *, no attach
+query IIII
+SELECT regexp_matches(macro_definition, 'account|credential|session_share|session_message', 'i'),
+       contains(macro_definition, '*'), regexp_matches(macro_definition, 'attach', 'i'),
+       len(regexp_extract_all(macro_definition, 'sqlite_scan\(db, ''(session|project|message|part)''\)'))
+FROM duckdb_functions() WHERE function_name = 'quackie_stack_opencode_records';
+----
+false	false	false	5

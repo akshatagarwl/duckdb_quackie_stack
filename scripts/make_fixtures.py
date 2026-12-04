@@ -386,3 +386,129 @@ for name, body in {
     "unknown.jsonl": b'{"kind": "mystery", "value": 1}\n',  # no runtime matches
 }.items():
     (DET / name).write_bytes(body)
+
+# opencode: one synthetic database, test/data/opencode/opencode.db, with the 1.19.6 columns of session,
+# project, message and part. The fenced tables hold one dummy row each, every text column a marker, so a
+# test can prove that no entry returns them. Fixed ids and times: two runs give the same bytes with the
+# same sqlite library (the header holds the library version, so another version can differ).
+import sqlite3
+
+OC = PI.parent / "opencode" / "opencode.db"
+OC.parent.mkdir(parents=True, exist_ok=True)
+if OC.exists():
+    OC.unlink()
+T0 = 1767225600000  # 2026-01-01T00:00:00Z, in ms
+OC_N = {"msg": 0, "prt": 0}
+
+
+def oc_id(kind):
+    OC_N[kind] += 1
+    return f"{kind}_{OC_N[kind]:04d}"
+
+
+db = sqlite3.connect(OC)
+db.execute("PRAGMA journal_mode=DELETE")
+db.executescript("""
+CREATE TABLE project (id TEXT PRIMARY KEY, worktree TEXT NOT NULL, vcs TEXT, name TEXT, icon_url TEXT,
+  icon_url_override TEXT, icon_color TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+  time_initialized INTEGER, sandboxes TEXT NOT NULL, commands TEXT);
+CREATE TABLE session (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, workspace_id TEXT, parent_id TEXT,
+  slug TEXT NOT NULL, directory TEXT NOT NULL, path TEXT, title TEXT NOT NULL, version TEXT NOT NULL,
+  share_url TEXT, summary_additions INTEGER, summary_deletions INTEGER, summary_files INTEGER,
+  summary_diffs TEXT, metadata TEXT, cost REAL, tokens_input INTEGER, tokens_output INTEGER,
+  tokens_reasoning INTEGER, tokens_cache_read INTEGER, tokens_cache_write INTEGER, revert TEXT,
+  permission TEXT, agent TEXT, model TEXT, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL,
+  time_compacting INTEGER, time_archived INTEGER);
+CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, time_created INTEGER NOT NULL,
+  time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+  time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+CREATE TABLE account (id TEXT PRIMARY KEY, email TEXT, url TEXT, access_token TEXT, refresh_token TEXT);
+CREATE TABLE control_account (id TEXT PRIMARY KEY, email TEXT, url TEXT, access_token TEXT);
+CREATE TABLE credential (id TEXT PRIMARY KEY, provider TEXT, type TEXT, key TEXT, value TEXT);
+CREATE TABLE session_share (session_id TEXT PRIMARY KEY, id TEXT, secret TEXT, url TEXT);
+""")
+for tbl in ("account", "control_account", "credential", "session_share"):
+    cols = [r[0] for r in db.execute(f"SELECT name FROM pragma_table_info('{tbl}')")]
+    db.execute(f"INSERT INTO {tbl} VALUES ({', '.join('?' for _ in cols)})", [f"FENCE-MARKER-{tbl}"] * len(cols))
+db.execute("INSERT INTO project VALUES ('proj_1', '/x/proj', 'git', 'proj', NULL, NULL, NULL, ?, ?, NULL, '[]', NULL)",
+           (T0, T0))
+
+
+def oc_session(sid, title, parent=None, n=0):
+    db.execute("INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, share_url, metadata,"
+               " revert, permission, agent, model, time_created, time_updated) VALUES"
+               " (?, 'proj_1', ?, ?, '/x/proj/sub', ?, '1.19.6', 'FENCE-MARKER-share_url', '{\"m\": \"FENCE-MARKER-metadata\"}',"
+               " NULL, '{\"p\": \"FENCE-MARKER-permission\"}', 'build', '{\"id\": \"model-o\"}', ?, ?)",
+               (sid, parent, sid.replace("_", "-"), title, T0 + n * 100000, T0 + n * 100000 + 60000))
+
+
+def oc_msg(sid, data, parts=(), dt=[0]):
+    dt[0] += 1000
+    mid, t = oc_id("msg"), T0 + dt[0]
+    db.execute("INSERT INTO message VALUES (?, ?, ?, ?, ?)", (mid, sid, t, t, json.dumps({**data,
+               "time": {"created": t, **({"completed": t + 500} if data["role"] == "assistant" else {})}})))
+    for p in parts:
+        pid = oc_id("prt")
+        if isinstance(p, dict) and isinstance(p.get("time"), dict):  # a part time is the message time plus 100 ms
+            p = {**p, "time": {k: t + 100 for k in p["time"]}}
+        if isinstance(p, dict) and isinstance(p.get("state", {}).get("time"), dict):
+            p = {**p, "state": {**p["state"], "time": {"start": t + 100, "end": t + 200}}}
+        body = p if isinstance(p, str) else json.dumps(p, ensure_ascii=False)
+        db.execute("INSERT INTO part VALUES (?, ?, ?, ?, ?, ?)", (pid, mid, sid, t, t, body))
+    return mid
+
+
+def oc_user(**kw):
+    return {"role": "user", "agent": "build", "model": {"providerID": "prov-o", "modelID": "model-o"},
+            "summary": {"diffs": []}, **kw}
+
+
+def oc_asst(parent, tok=(100, 20, 5, 300, 40), **kw):
+    i, o, r, cr, cw = tok
+    return {"role": "assistant", "parentID": parent, "mode": "build", "agent": "build",
+            "path": {"cwd": "/x/proj/sub", "root": "/x/proj"}, "cost": 0.01, "modelID": "model-o", "providerID": "prov-o",
+            "tokens": {"total": i + o + r + cr + cw, "input": i, "output": o, "reasoning": r, "cache": {"read": cr, "write": cw}},
+            "finish": "stop", **kw}
+
+
+def oc_text(t, **kw):
+    return {"type": "text", "text": t, "time": {"start": 0, "end": 0}, **kw}
+
+
+def oc_tool(cid, tool, status, inp, **st):
+    return {"type": "tool", "tool": tool, "callID": cid,
+            "state": {"status": status, "input": inp, "time": {"start": 0, "end": 0}, **st}}
+
+
+S1, S2 = "ses_0001", "ses_0002"
+oc_session(S1, "Opencode fixture session")
+m = oc_msg(S1, oc_user(), [oc_text("Hello **world** 🦆"), {"type": "agent", "name": "build"}])
+oc_msg(S1, oc_asst(m), [
+    {"type": "step-start"}, {"type": "reasoning", "text": "Thinking about it", "time": {"start": 0, "end": 0}},
+    oc_text("I will read the file."),
+    oc_tool("call_1", "read", "completed", {"filePath": "/x/a.txt"}, output="1: hello", title="a.txt", metadata={}),
+    oc_tool("call_2", "bash", "error", {"command": "false"}, error="exit 1"),
+    {"type": "step-finish", "reason": "tool-calls", "cost": 0.01, "tokens": {"input": 100, "output": 20}}])
+oc_msg(S1, oc_user(), [oc_text('<cof-say as="cli" from="peer-a">hi from peer</cof-say>')])
+m = oc_msg(S1, oc_user(), [{"type": "subtask", "prompt": "Count files", "description": "count", "agent": "general"}])
+oc_msg(S1, oc_asst(m, (10, 2, 0, 0, 0)), [
+    oc_tool("call_3", "bash", "running", {"command": "sleep 9"}),
+    {"type": "retry", "attempt": 1, "error": {"name": "APIError", "data": {"message": "synthetic overload"}},
+     "time": {"created": 0}}])
+oc_msg(S1, oc_asst(m, (1, 1, 0, 0, 0), error={"name": "MessageAbortedError", "data": {"message": "The operation was aborted."}}),
+       [oc_text("partial")])
+m = oc_msg(S1, oc_user(), [oc_text("Second request"),
+                           {"type": "file", "mime": "image/png", "filename": "shot.png", "url": "data:image/png;base64,AAAA"},
+                           oc_text("ignored note", ignored=True)])
+oc_msg(S1, oc_user(), [{"type": "compaction", "auto": True, "overflow": False}])
+oc_msg(S1, oc_asst(m, (50, 10, 0, 0, 0), summary=True), [oc_text("Summary: files listed.")])
+m = oc_msg(S1, oc_user(system="Extra system text"), [oc_text("Continue if you have next steps", synthetic=True)])
+oc_msg(S1, oc_asst(m, (5, 3, 0, 0, 0)), [
+    {"type": "patch", "hash": "abc", "files": ["/x/a.txt"]}, {"type": "snapshot", "snapshot": "abc"},
+    {"type": "future_type", "x": 1}, oc_text("Done."), "not json"])
+oc_session(S2, "Child session", parent=S1, n=1)
+m = oc_msg(S2, oc_user(), [oc_text("Count files")])
+oc_msg(S2, oc_asst(m, (3, 2, 0, 0, 0)), [oc_text("2 files")])
+db.commit()
+db.close()

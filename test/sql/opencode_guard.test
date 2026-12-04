@@ -1,0 +1,25 @@
+# name: test/sql/opencode_guard.test
+# description: opencode adapter guards: the JSONL entries are unchanged, and a database in a JSONL glob still raises
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# read_session_events keeps the definition of da740da: its tail now comes from a C++ constant that the
+# opencode entry shares. The md5 pins the whole rendered definition, so an edit of the tail fails here
+query TI
+SELECT md5(macro_definition), length(macro_definition) FROM duckdb_functions() WHERE function_name = 'read_session_events';
+----
+6d8a258e7599f3b06528dd5a547ddbd3	3162
+
+query TI
+SELECT md5(macro_definition), length(macro_definition) FROM duckdb_functions() WHERE function_name = 'read_session';
+----
+49f051188eb8c2c941e03367b50ac880	12826
+
+# a database is not JSONL: read_text refuses it, as before (the README names read_opencode_events)
+statement error
+SELECT count(*) FROM read_session_events('test/data/opencode/opencode.db');
+----
+<REGEX>:.*could not read content of file .*opencode.db.* as valid UTF-8.*
