@@ -1,8 +1,8 @@
 # quackie_stack
 
 quackie_stack is a DuckDB extension that reads agent session logs with SQL.
-It reads Claude Code and pi (pi-coding-agent) logs: one JSON object per line, in `.jsonl` files.
-One query can read files of both runtimes (see "Runtimes").
+It reads Claude Code, pi (pi-coding-agent) and agy (Antigravity CLI) logs: one JSON object per
+line, in `.jsonl` files. One query can read files of all three runtimes (see "Runtimes").
 Each function is a table macro that takes a path or a glob.
 
 The extension gives each log file four views:
@@ -105,7 +105,7 @@ Two cases give several events one key:
   skill lists.
 
 Parameters: `runtime := 'auto'`. `'auto'` detects the runtime of each file (see "Runtimes").
-`'claude-code'` and `'pi'` require that runtime: a file of another runtime gives an error.
+`'claude-code'`, `'pi'` and `'agy'` require that runtime: a file of another runtime gives an error.
 
 ### read_session
 
@@ -201,8 +201,8 @@ Parameters: as for `read_session_lines`.
 `read_session_ledger` detects the runtime of each file, in this order. The other functions use it.
 
 1. **pi**: line 1 is a `{"type": "session"}` header.
-2. **agy**: a record has `step_index` and `source`. agy is detected but not read yet:
-   `read_session_events` gives an error.
+2. **agy**: a record has `step_index`, a string `type`, and a `source` of `USER_EXPLICIT`,
+   `USER_IMPLICIT`, `MODEL`, `SYSTEM` or `SYSTEM_SDK`.
 3. **claude-code**: a record has `type`, `uuid` and `message`, or every record is one that the
    Claude Code ledger names (for example, a file that holds only a `last-prompt` record).
 
@@ -235,11 +235,58 @@ pi writes one file per session: `~/.pi/agent/sessions/--<path>--/<timestamp>_<se
 - In `read_session_list`, `title` is the latest `session_info` name. A fork (a header with
   `parentSession`) has `parent_session_id` set and `agent_type = 'fork'`.
 
+### agy
+
+agy writes one folder per conversation:
+`~/.gemini/antigravity-cli/brain/<conversation-id>/.system_generated/logs/`. Each line of a log is
+one step.
+
+- `session_id` is the folder name `<conversation-id>`, not the file stem (`transcript`).
+- **Compact file and full file.** The folder holds `transcript.jsonl` (the compact file: agy
+  truncates large outputs) and `transcript_full.jsonl` (the full file: the same steps, untruncated).
+  When the input holds both files of one folder, the full file is dropped: the compact file is the
+  record, because cof's offsets come from it. A full file read alone is read like a compact file,
+  with `cof_doc_id` NULL. A truncated step keeps the truncated text, and `data.truncated_fields`
+  names the fields. `read_session_records` keeps both files.
+- Steps and kinds:
+  - `USER_INPUT` gives a `message`. A request of only `<cof-say>` blocks is from a peer and opens
+    a run; a `USER_IMPLICIT` step is the harness and opens a run; other user steps open a turn.
+    `content` is the step's text verbatim; `data.request` holds the cleaned request (the inner
+    text of `<USER_REQUEST>`, else the text without the metadata blocks).
+  - `PLANNER_RESPONSE` gives a `thinking`, a `message` and one `tool_call` per call, in that
+    order. A missing or empty field gives no event. `data.input` holds the call's `args`, with
+    each string value that is JSON text parsed; `data.args` keeps the raw object.
+  - `GENERIC` gives a `tool_result`. A typed result step (`VIEW_FILE`, `RUN_COMMAND`,
+    `LIST_DIRECTORY`, `CODE_ACTION`, `GREP_SEARCH`, ...) gives a `tool_result` only when it pairs
+    with a call of its own tool; else it is `unknown` in the ledger and gives no event.
+  - `SYSTEM_MESSAGE` gives a `message` from the harness and opens a run.
+  - `CHECKPOINT` gives a `compaction`; its token counts stay in `data`.
+  - `ERROR_MESSAGE` gives an `error` (actor `harness`), with `content`, else `error`.
+  - Any other step type is `unknown` in the ledger.
+- **The call id is synthetic: agy writes none.** The call `k` (from 0) of step `S` gets
+  `call_id = '<S>.<k>'`, where `<S>` is the step's `step_index`. Results pair with calls in file
+  order: the `m`-th result step after a planner step with calls answers its call `m`. A user step
+  ends the pairing, and a result with no call left has `call_id` NULL (a late result). A paired
+  result has `data.paired = 'order'` and `tool` set to its call's name. Do not take this id as one
+  that agy wrote.
+- Tokens come from the planner step: `input_tokens`, `output_tokens` and `cache_read_tokens`.
+  agy writes no cache-write count, so `tokens_cache_write` is NULL.
+- `cof_doc_id` follows cof's agy adapter: the prefix is the folder id; a planner step with no
+  content uses its thinking; `#tu<k>` counts tool calls only; a `GENERIC` result has a key with no
+  suffix; a user step whose cleaned request is empty, and a `USER_IMPLICIT` step, have no key.
+- No step carries the system prompt or the skill list, so agy gives no `system_prompt` or
+  `skill_list` events.
+- In `read_session_list`, `started_at` and `ended_at` come from `created_at`. `title`, `cwd` and
+  the parent of a sub-agent are only in agy's `conversation_summaries.db`, which quackie_stack does
+  not read: they are NULL. A sub-agent is its own folder, read as its own session, and
+  `subagents := false` does not remove it.
+
 ### Internal macros
 
-`quackie_stack_ev_claude_code` and `quackie_stack_ev_pi` are internal. Each turns one runtime's
-records into event rows, before `read_session_events` numbers them. `quackie_stack_lines` gives
-the lines with the runtime of each file, and `quackie_stack_cc_disposition` gives the Claude Code
+`quackie_stack_ev_claude_code`, `quackie_stack_ev_pi` and `quackie_stack_ev_agy` are internal.
+Each turns one runtime's records into event rows, before `read_session_events` numbers them.
+`quackie_stack_lines` gives the lines with the runtime of each file (and, for agy, the result
+pairing of each line), and `quackie_stack_cc_disposition` gives the Claude Code
 disposition of one record. DuckDB has no private macros, so you can call them, but their columns
 can change in any version.
 

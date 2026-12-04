@@ -1,0 +1,2 @@
+{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}
+{"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok"}

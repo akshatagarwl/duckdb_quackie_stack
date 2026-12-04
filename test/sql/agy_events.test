@@ -1,0 +1,128 @@
+# name: test/sql/agy_events.test
+# description: agy adapter: one event per step part, runtime and session id, turns and runs, usage, paired calls, errors
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_session_events(getvariable('p'));
+
+# every part of every step is one event (counted by hand from scripts/make_fixtures.py);
+# the unmatched RUN_COMMAND step and the TASK_BOUNDARY step give none
+query TI
+SELECT kind, count(*) FROM e GROUP BY kind ORDER BY kind;
+----
+compaction	1
+error	2
+message	8
+thinking	2
+tool_call	8
+tool_result	6
+
+# the session id is the conversation folder, not the file stem transcript
+query TTI
+SELECT DISTINCT runtime, session_id, count(*) OVER () FROM e;
+----
+agy	00000000-0000-4000-8000-000000000001	27
+
+query I
+SELECT count(*) FROM read_session_events(getvariable('p'), runtime := 'agy');
+----
+27
+
+# a typed request opens a turn; a peer (<cof-say> only), a SYSTEM_MESSAGE and a USER_IMPLICIT step open runs;
+# a request of only metadata blocks still opens a turn
+query ITIIT
+SELECT source_seq, trigger, turn, run, actor FROM e WHERE trigger IS NOT NULL ORDER BY seq;
+----
+1	turn	1	0	user
+7	run	1	1	peer
+10	turn	2	0	user
+14	run	2	1	harness
+15	run	2	2	harness
+21	turn	3	0	user
+
+# usage: on the first event of each model step only; agy writes no cache-write count
+query IITIIII
+SELECT source_seq, source_part, model, tokens_input, tokens_output, tokens_cache_read, tokens_cache_write
+FROM e WHERE tokens_input IS NOT NULL ORDER BY seq;
+----
+2	0	model-g	10	20	100	NULL
+5	0	model-g	11	5	100	NULL
+6	0	model-g	12	4	100	NULL
+8	0	NULL	13	6	100	NULL
+11	0	NULL	14	7	100	NULL
+16	0	NULL	15	8	100	NULL
+
+query I
+SELECT count(*) FROM e WHERE tokens_output IS NOT NULL AND source_part > 0;
+----
+0
+
+# a checkpoint keeps its counts in data, not in the token columns
+query IT
+SELECT count(*) FILTER (tokens_input IS NOT NULL), any_value(data::JSON ->> '$.input_tokens') FROM e WHERE kind = 'compaction';
+----
+0	1
+
+# the synthetic call_id: step index, a dot, the call's place in the step; results pair in file order
+query ITTT
+SELECT r.source_seq, r.call_id, c.tool, r.tool FROM e r LEFT JOIN e c ON c.call_id = r.call_id AND c.kind = 'tool_call'
+WHERE r.kind = 'tool_result' ORDER BY r.seq;
+----
+3	1.0	run_command	run_command
+4	1.1	view_file	view_file
+9	7.0	run_command	run_command
+12	10.0	view_file	view_file
+17	15.0	invoke_subagent	invoke_subagent
+23	NULL	NULL	NULL
+
+# a paired result says it was paired by order
+query TI
+SELECT data::JSON ->> '$.paired', count(*) FROM e WHERE kind = 'tool_result' GROUP BY ALL ORDER BY ALL;
+----
+order	5
+NULL	1
+
+# calls with no result: two cut off by turn 2, and list_dir, whose step (RUN_COMMAND) does not match it
+query T
+SELECT list(call_id ORDER BY seq)::VARCHAR FROM e c WHERE kind = 'tool_call'
+AND NOT EXISTS (SELECT 1 FROM e r WHERE r.kind = 'tool_result' AND r.call_id = c.call_id);
+----
+[7.1, 7.2, 10.1]
+
+# data.input holds the decoded args (no inner quotes); data.args keeps the raw object
+query TT
+SELECT data::JSON -> '$.input', data::JSON ->> '$.args.CommandLine' FROM e WHERE call_id = '1.0' AND kind = 'tool_call';
+----
+{"CommandLine":"ls -la","Cwd":"/work/agy"}	"ls -la"
+
+# the user step keeps its content verbatim; the cleaned request is in data
+query T
+SELECT data::JSON ->> '$.request' FROM e WHERE source_seq = 1;
+----
+Please **list** files 🦆
+
+# two harness errors: one from content, one from error
+query ITT
+SELECT source_seq, actor, content FROM e WHERE kind = 'error' ORDER BY seq;
+----
+18	harness	Error: synthetic stream interrupted
+19	harness	synthetic overload
+
+# a truncated step keeps its text and names the truncated fields
+query T
+SELECT data::JSON -> '$.truncated_fields' FROM e WHERE source_seq = 17;
+----
+["content"]
+
+# source_id is the step index; ts is created_at; steps have no parent
+query TTT
+SELECT source_id, parent_source_id, ts FROM e WHERE source_seq = 10;
+----
+9	NULL	2026-01-02T00:00:09Z

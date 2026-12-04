@@ -1,0 +1,2 @@
+{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-01-02T00:00:00Z", "content": "<USER_REQUEST>\nHello\n</USER_REQUEST>"}
+{"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-01-02T00:00:01Z", "content": "Hi", "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0}

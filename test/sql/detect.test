@@ -28,16 +28,35 @@ SELECT count(*) FROM read_session_ledger(['test/data/detect/empty.jsonl', 'test/
 ----
 0
 
-# agy is detected, not read yet
+# agy is detected and read
 query T
 SELECT DISTINCT runtime FROM read_session_ledger('test/data/detect/agy.jsonl');
 ----
 agy
 
-statement error
+query I
 SELECT count(*) FROM read_session_events('test/data/detect/agy.jsonl');
 ----
-quackie_stack: unsupported runtime agy
+1
+
+# agy with a blank first line, and an agy step in a file that also holds a Claude Code record
+query TT
+SELECT parse_filename(filename), any_value(runtime) FROM read_session_ledger(['test/data/detect/agy-blank-first.jsonl', 'test/data/detect/agy-mixed.jsonl']) GROUP BY ALL ORDER BY ALL;
+----
+agy-blank-first.jsonl	agy
+agy-mixed.jsonl	agy
+
+query TT
+SELECT record_type, disposition FROM read_session_ledger('test/data/detect/agy-mixed.jsonl') ORDER BY source_seq;
+----
+user	unknown
+PLANNER_RESPONSE	emitted
+
+# step_index and source alone are not agy: the source must be an agy source and the step must have a type
+statement error
+SELECT count(*) FROM read_session_events('test/data/detect/not-agy.jsonl');
+----
+<REGEX>:.*quackie_stack: no runtime matches .*not-agy.jsonl.*
 
 # a file of unknown JSON matches no runtime: the error lists the runtimes
 statement error

@@ -1,0 +1,47 @@
+# name: test/sql/agy_mixed.test
+# description: agy adapter: one call reads Claude Code, pi and agy files together; each file keeps its own runtime
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = ['test/data/claude/proj/**/*.jsonl', 'test/data/pi/proj/**/*.jsonl', 'test/data/agy/brain/*/.system_generated/logs/*.jsonl'];
+
+statement ok
+CREATE TABLE m AS SELECT * FROM read_session_events(getvariable('p'));
+
+query TI
+SELECT runtime, count(DISTINCT filename) FROM m GROUP BY ALL ORDER BY ALL;
+----
+agy	3
+claude-code	3
+pi	2
+
+# the Claude Code rows are the rows of a Claude-Code-only read
+query I
+SELECT count(*) FROM (
+  (SELECT * EXCLUDE (runtime) FROM m WHERE runtime = 'claude-code'
+   EXCEPT ALL SELECT * EXCLUDE (runtime) FROM read_session_events('test/data/claude/proj/**/*.jsonl'))
+  UNION ALL
+  (SELECT * EXCLUDE (runtime) FROM read_session_events('test/data/claude/proj/**/*.jsonl')
+   EXCEPT ALL SELECT * EXCLUDE (runtime) FROM m WHERE runtime = 'claude-code'));
+----
+0
+
+# the pi rows are the rows of a pi-only read
+query I
+SELECT count(*) FROM (
+  (SELECT * EXCLUDE (runtime) FROM m WHERE runtime = 'pi'
+   EXCEPT ALL SELECT * EXCLUDE (runtime) FROM read_session_events('test/data/pi/proj/**/*.jsonl'))
+  UNION ALL
+  (SELECT * EXCLUDE (runtime) FROM read_session_events('test/data/pi/proj/**/*.jsonl')
+   EXCEPT ALL SELECT * EXCLUDE (runtime) FROM m WHERE runtime = 'pi'));
+----
+0
+
+statement error
+SELECT count(*) FROM read_session_events(getvariable('p'), runtime := 'agy');
+----
+<REGEX>:.*quackie_stack: unsupported runtime agy for the (claude-code|pi) file.*

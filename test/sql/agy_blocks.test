@@ -1,0 +1,48 @@
+# name: test/sql/agy_blocks.test
+# description: agy adapter: read_session builds valid blocks; a paired result sits one level under its call
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+INSTALL markdown FROM community;
+
+statement ok
+LOAD markdown;
+
+statement ok
+INSTALL duck_block_utils FROM community;
+
+statement ok
+LOAD duck_block_utils;
+
+statement ok
+CREATE TABLE b AS SELECT * FROM read_session('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl');
+
+query II
+SELECT count(*), count(*) FILTER (r.valid) FROM (SELECT filename, duck_blocks_validate(list({'kind': kind, 'element_type': element_type, 'content': content, 'level': level, 'encoding': encoding, 'attributes': attributes, 'element_order': element_order} ORDER BY element_order)) AS r FROM b GROUP BY filename);
+----
+1	1
+
+# every paired result sits exactly one level under its call (blocks.test query)
+query II
+WITH c AS (SELECT filename, attributes['call_id'] id, level, element_order o FROM b WHERE attributes['event'] = 'tool_call'),
+r AS (SELECT filename, attributes['call_id'] id, level, element_order o FROM b WHERE attributes['event'] = 'tool_result'),
+n AS (SELECT r.level - c.level d, r.id FROM r JOIN c USING (filename, id))
+SELECT count(*), count(*) FILTER (d <> 1) FROM n;
+----
+5	0
+
+# the result with no call goes in a late-result section
+query I
+SELECT count(*) FROM b WHERE attributes['role'] = 'tool_result_late';
+----
+1
+
+# the decoded args show with no inner quotes
+query T
+SELECT content FROM b WHERE attributes['role'] = 'definition' AND content = 'ls -la';
+----
+ls -la

@@ -1,0 +1,37 @@
+# name: test/sql/agy_ledger.test
+# description: agy adapter: every agy step has a disposition; only TASK_BOUNDARY and an unmatched typed step are unknown
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+CREATE TABLE r AS SELECT * FROM read_session_ledger('test/data/agy/brain/*/.system_generated/logs/transcript.jsonl');
+
+query TTTI
+SELECT runtime, record_type, record_subtype, count(*) FROM r WHERE disposition = 'unknown' GROUP BY ALL ORDER BY ALL;
+----
+agy	RUN_COMMAND	MODEL	1
+agy	TASK_BOUNDARY	SYSTEM	1
+
+# a typed step that pairs with a call of its tool is emitted
+query TTT
+SELECT source_id, record_type, disposition FROM r WHERE record_type = 'VIEW_FILE';
+----
+11	VIEW_FILE	emitted
+
+query TI
+SELECT record_subtype, count(*) FROM r WHERE contains(filename, '000000000001') GROUP BY ALL ORDER BY ALL;
+----
+MODEL	13
+SYSTEM	5
+USER_EXPLICIT	4
+USER_IMPLICIT	1
+
+# every record that gives an event is emitted
+query I
+SELECT count(*) FROM read_session_events('test/data/agy/brain/*/.system_generated/logs/transcript.jsonl') e
+JOIN r ON r.filename = e.filename AND r.source_seq = e.source_seq WHERE r.disposition <> 'emitted';
+----
+0

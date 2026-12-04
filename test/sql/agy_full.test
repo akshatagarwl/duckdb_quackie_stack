@@ -1,0 +1,45 @@
+# name: test/sql/agy_full.test
+# description: agy adapter: the compact file is the record; a full file is read only when it is alone
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# a glob over folder 1 reads both files, but gives the events of the compact file only
+query II
+SELECT count(*), count(DISTINCT filename) FROM read_session_events('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/*.jsonl');
+----
+27	1
+
+query I
+SELECT count(*) FROM read_session_events('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/*.jsonl')
+WHERE ends_with(filename, 'transcript_full.jsonl');
+----
+0
+
+# the full file read alone reads like a compact file, with the untruncated text and no cof_doc_id
+query IIT
+SELECT count(*), count(cof_doc_id), max(content) FILTER (source_seq = 17)
+FROM read_session_events('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript_full.jsonl');
+----
+27	0	Sub-agent says: 2 files. Counted a.txt and b.txt.
+
+# a full file with no compact file beside it reads; its session id is the folder id
+query TII
+SELECT DISTINCT session_id, count(*) OVER (), count(cof_doc_id) OVER ()
+FROM read_session_events('test/data/agy/brain/*/.system_generated/logs/*.jsonl') WHERE contains(filename, '000000000003');
+----
+00000000-0000-4000-8000-000000000003	2	0
+
+# read_session_records still gives every line of every file
+query I
+SELECT count(DISTINCT filename) FROM read_session_records('test/data/agy/brain/*/.system_generated/logs/*.jsonl');
+----
+4
+
+# read_session_list gives one session for the folder, not one per file
+query I
+SELECT count(*) FROM read_session_list('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/*.jsonl');
+----
+1

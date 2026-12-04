@@ -18,11 +18,13 @@
 //
 //   quackie_stack_ev_claude_code   Claude Code records to event rows
 //   quackie_stack_ev_pi            pi records to event rows
-//   quackie_stack_lines            the lines, with is_pi and rt (the runtime) per file
+//   quackie_stack_ev_agy           agy (Antigravity CLI) steps to event rows
+//   quackie_stack_lines            the lines, with is_pi and rt (the runtime) per file, and ap (the agy
+//                                  result pairing) per line
 //   quackie_stack_cc_disposition   (scalar) the Claude Code disposition of one record
 //
 // The runtime of a file is detected per file (quackie_stack_lines): pi when line 1 is a
-// {"type": "session"} header; agy when a record has step_index and source (not read yet);
+// {"type": "session"} header; agy when a record has step_index, a string type and an agy source;
 // claude-code when a record has type, uuid and message, or when every record is one the
 // Claude Code ledger names.
 //
@@ -69,17 +71,27 @@ END
 // file) would hold every line in memory.
 static const char *INTERNAL_LINES_SQL = R"SQL(
 WITH files AS (
-    SELECT t.filename AS fn, t.content AS body
+    SELECT t.filename AS fn, t.content AS body,
+           -- a line that starts with {"step_index": (agy writes that key first): the gate of the agy
+           -- result pairing. A test on rt there would make every query detect the runtimes, because
+           -- the unnest of the pairing cannot be pruned
+           starts_with(t.content, '{"step_index":') OR contains(t.content, chr(10) || '{"step_index":') AS agy_like
     FROM read_text(src) t
-    WHERE NOT contains(t.filename, '/subagents/')
-       OR (subagents AND (all_files OR starts_with(parse_filename(t.filename), 'agent-')))
+    WHERE (NOT contains(t.filename, '/subagents/')
+           OR (subagents AND (all_files OR starts_with(parse_filename(t.filename), 'agent-'))))
+      -- only_rt := 'agy' (the agy front): a file with no step_index key cannot be agy, so it is not split
+      AND (only_rt IS DISTINCT FROM 'agy' OR contains(t.content, '"step_index"'))
 ), split AS (
-    SELECT fn, string_split(body, chr(10)) AS ls FROM files
+    -- agy_id: the agy conversation folder, three levels above the file (the stem is transcript). It is
+    -- a path rule, not a runtime rule: a query that needs only session_id then does not detect runtimes
+    SELECT fn, agy_like, string_split(body, chr(10)) AS ls,
+           nullif(regexp_extract(fn, '([^/]+)/\.system_generated/logs/[^/]+$', 1), '') AS agy_id
+    FROM files
 ), headed AS (
     -- a pi file: line 1 is the session header. Its id is the session id; the stem is <ts>_<id>
-    SELECT fn, ls, CASE WHEN json_valid(ls[1]) THEN ls[1]::JSON END AS j1 FROM split
+    SELECT fn, ls, agy_id, agy_like, CASE WHEN json_valid(ls[1]) THEN ls[1]::JSON END AS j1 FROM split
 ), shaped AS (
-    SELECT fn, ls,
+    SELECT fn, ls, agy_id, agy_like,
            CASE WHEN j1 ->> '$.type' = 'session'
                 THEN coalesce(j1 ->> '$.id', regexp_extract(parse_filename(fn, true), '[^_]*$')) END AS pi_id,
            -- per line: has step_index, source, type, uuid, message (one parse); NULL when not JSON
@@ -89,11 +101,18 @@ WITH files AS (
            END AS ks
     FROM headed
 ), detected AS (
-    -- pi when line 1 is a session header; agy when a record has step_index and source; claude-code
-    -- when a record has type, uuid and message, or when no record is unknown to the Claude Code ledger
-    SELECT fn, ls, pi_id,
+    -- pi when line 1 is a session header; agy when a record has step_index, a string type and an agy
+    -- source; claude-code when a record has type, uuid and message, or when no record is unknown to the
+    -- Claude Code ledger
+    SELECT fn, ls, pi_id, agy_id, agy_like,
            CASE WHEN pi_id IS NOT NULL THEN 'pi'
-                WHEN coalesce(list_bool_or(list_transform(ks, lambda k: k[1] AND k[2])), false) THEN 'agy'
+                -- the cheap key test first: only a file that passes it pays for the value test
+                WHEN coalesce(list_bool_or(list_transform(ks, lambda k: k[1] AND k[2] AND k[3])), false)
+                     AND coalesce(list_bool_or(list_transform(ls, lambda x:
+                           CASE WHEN json_valid(x) AND json_type(x) = 'OBJECT'
+                                THEN json_type(x::JSON, '$.type') = 'VARCHAR'
+                                     AND x::JSON ->> '$.source' IN ('USER_EXPLICIT', 'USER_IMPLICIT', 'MODEL', 'SYSTEM', 'SYSTEM_SDK')
+                                     AND json_exists(x, '$.step_index') END)), false) THEN 'agy'
                 WHEN coalesce(list_bool_or(list_transform(ks, lambda k: k[3] AND k[4] AND k[5])), false) THEN 'claude-code'
                 -- its own branch: CASE reads the dispositions only for a file no branch above matched
                 WHEN NOT coalesce(list_bool_or(list_transform(ls, lambda x:
@@ -105,12 +124,59 @@ WITH files AS (
                   THEN 'claude-code'
            END AS rt
     FROM shaped
+), kept AS (
+    -- only_rt: the front of one runtime reads only the files of that runtime; the unnest and the
+    -- offset window then skip the other files
+    SELECT * FROM detected WHERE only_rt IS NULL OR rt = only_rt
+), agy_steps AS (
+    -- agy only: one small struct per line, from the list of lines, before the unnest
+    SELECT fn, ls, pi_id, rt, agy_id, agy_like,
+           CASE WHEN agy_like THEN list_transform(ls, lambda x: CASE WHEN json_valid(x) AND json_type(x) = 'OBJECT'
+                THEN struct_pack(t := x::JSON ->> '$.type', s := x::JSON ->> '$.source', si := x::JSON ->> '$.step_index',
+                                 nc := coalesce(json_array_length(x::JSON, '$.tool_calls'), 0),
+                                 nm := json_extract_string(x::JSON, '$.tool_calls[*].name')) END) END AS st
+    FROM kept
+), agy_ix AS (
+    -- the lines of planner steps with calls, of user steps, and of result candidates (MODEL steps
+    -- that are not planner steps)
+    SELECT *,
+           -- each list expression sits in CASE WHEN agy_like: a lambda costs time per row even on a NULL
+           -- list (synthA, 5000 files: ledger 1.5 s to 4.8 s without the CASE)
+           CASE WHEN agy_like THEN list_filter(generate_series(1, len(st)), lambda i: st[i].t = 'PLANNER_RESPONSE' AND st[i].nc > 0) END AS pl,
+           CASE WHEN agy_like THEN list_filter(generate_series(1, len(st)), lambda i: st[i].t = 'USER_INPUT') END AS ul,
+           CASE WHEN agy_like THEN list_filter(generate_series(1, len(st)), lambda i: st[i].s = 'MODEL' AND st[i].t IS DISTINCT FROM 'PLANNER_RESPONSE') END AS cl
+    FROM agy_steps
+), agy_blk AS (
+    -- per candidate: s, the latest planner step with calls before it; u, the latest user step before it
+    SELECT *, CASE WHEN agy_like THEN list_transform(generate_series(1, len(st)), lambda i: CASE WHEN list_contains(cl, i) THEN struct_pack(i := i,
+                  s := list_max(list_filter(pl, lambda p: p < i)), u := list_max(list_filter(ul, lambda q: q < i))) END) END AS bk
+    FROM agy_ix
+), agy_pos AS (
+    -- m: the candidates between s and it. The call m of s pairs, unless a user step came after s or s
+    -- has no call m
+    SELECT *, CASE WHEN agy_like THEN list_transform(bk, lambda r: CASE WHEN r IS NOT NULL THEN struct_pack(i := r.i, s := r.s,
+                  m := len(list_filter(cl, lambda c: c > r.s AND c < r.i)),
+                  ok := r.s IS NOT NULL AND (r.u IS NULL OR r.u < r.s)
+                        AND len(list_filter(cl, lambda c: c > r.s AND c < r.i)) < st[r.s].nc) END) END AS ps
+    FROM agy_blk
+), agy_paired AS (
+    -- ap per line: res (the step is a tool result), cid (the synthetic call id s.m), tool (the call's name).
+    -- A GENERIC step is always a result. A typed step (VIEW_FILE, ...) is one only when its call has its tool.
+    SELECT fn, ls, pi_id, rt, agy_id,
+           CASE WHEN agy_like THEN list_transform(ps, lambda r: CASE WHEN r IS NOT NULL THEN struct_pack(
+               res := st[r.i].t = 'GENERIC' OR (r.ok AND (lower(st[r.i].t) = st[r.s].nm[r.m + 1]
+                        OR (st[r.i].t = 'LIST_DIRECTORY' AND st[r.s].nm[r.m + 1] = 'list_dir')
+                        OR (st[r.i].t = 'CODE_ACTION' AND st[r.s].nm[r.m + 1] IN ('replace_file_content', 'write_to_file')))),
+               cid := CASE WHEN r.ok THEN st[r.s].si || '.' || r.m END,
+               tool := CASE WHEN r.ok THEN st[r.s].nm[r.m + 1] END) END) END AS aps
+    FROM agy_pos
 ), numbered AS (
-    SELECT fn, unnest(ls) AS line_text, generate_subscripts(ls, 1) AS source_seq, len(ls) AS nl, pi_id, rt
-    FROM detected
+    -- aps is NULL for a file that is not agy: unnest pads it with NULL
+    SELECT fn, unnest(ls) AS line_text, unnest(aps) AS ap, generate_subscripts(ls, 1) AS source_seq, len(ls) AS nl, pi_id, rt, agy_id
+    FROM agy_paired
 ), offsets AS (
     -- source_offset is the byte offset of the line: cof's seq
-    SELECT fn, source_seq, line_text, nl, pi_id, rt,
+    SELECT fn, source_seq, line_text, ap, nl, pi_id, rt, agy_id,
            (sum(strlen(line_text) + 1) OVER (PARTITION BY fn ORDER BY source_seq) - strlen(line_text) - 1)::BIGINT AS source_offset
     FROM numbered
 ), parsed AS (
@@ -126,12 +192,13 @@ WITH files AS (
 )
 SELECT fn AS filename,
        CASE WHEN pi_id IS NOT NULL THEN pi_id
+            WHEN agy_id IS NOT NULL THEN agy_id
             WHEN is_sub THEN root_id || '/' || parse_filename(fn, true) ELSE parse_filename(fn, true) END AS session_id,
        source_seq::BIGINT AS source_seq, source_offset, line_text,
        CASE WHEN json_type(jj) = 'OBJECT' THEN jj END AS j,
        -- only the last piece of a file lacks its \n: a line has its \n when another piece follows it
        source_seq < nl AS has_newline,
-       pi_id IS NOT NULL AS is_pi, rt
+       pi_id IS NOT NULL AS is_pi, rt, ap
 FROM named
 )SQL";
 
@@ -147,6 +214,7 @@ WITH typed AS (
                   CASE l.j ->> '$.type' WHEN 'message' THEN l.j ->> '$.message.role' WHEN 'usage' THEN l.j ->> '$.kind'
                                         WHEN 'custom' THEN l.j ->> '$.customType'
                                         WHEN 'custom_message' THEN l.j ->> '$.customType' END
+                WHEN l.rt = 'agy' THEN l.j ->> '$.source'
                 ELSE
            CASE l.j ->> '$.type' WHEN 'attachment' THEN l.j ->> '$.attachment.type'
                                  WHEN 'system' THEN l.j ->> '$.subtype' END END AS record_subtype
@@ -164,12 +232,16 @@ SELECT t.*,
                 WHEN t.record_type IN ('session', 'model_change', 'thinking_level_change', 'usage', 'custom', 'label',
                                        'session_info', 'context_edit') THEN 'ignored'
                 ELSE 'unknown' END
+         WHEN t.rt = 'agy' THEN
+           CASE WHEN t.record_type IN ('USER_INPUT', 'PLANNER_RESPONSE', 'GENERIC', 'SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE')
+                  OR coalesce(t.ap.res, false) THEN 'emitted'
+                ELSE 'unknown' END
          ELSE quackie_stack_cc_disposition(t.record_type, t.record_subtype, t.j)
        END AS disposition
 FROM typed t
 )
 SELECT t.session_id, t.rt AS runtime, t.source_seq, t.source_offset,
-       CASE WHEN t.is_pi THEN t.j ->> '$.id' ELSE t.j ->> '$.uuid' END AS source_id,
+       CASE WHEN t.is_pi THEN t.j ->> '$.id' WHEN t.rt = 'agy' THEN t.j ->> '$.step_index' ELSE t.j ->> '$.uuid' END AS source_id,
        t.record_type, t.record_subtype, t.disposition,
        t.line_text AS record, t.filename, t.has_newline
 FROM disposed t
@@ -539,6 +611,137 @@ WITH ln AS MATERIALIZED (
 SELECT ev.*, 'pi' AS runtime FROM ev
 )SQL";
 
+// The agy (Antigravity CLI) front: agy steps to event rows, in the same columns as the other fronts.
+// A step is flat, so the front makes the parts of a model step itself. agy writes no tool-call id:
+// quackie_stack_lines pairs results with calls by file order (ap), and call_id is <step_index>.<k>.
+static const char *EV_AGY_SQL = R"SQL(
+WITH ln AS MATERIALIZED (
+    SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.source_offset, l.j AS raw, l.ap,
+           l.j ->> '$.type' AS stype, l.j ->> '$.source' AS ssrc,
+           -- cof indexes only the compact file: a full file gets no cof_doc_id
+           CASE WHEN NOT ends_with(l.filename, 'transcript_full.jsonl') THEN l.session_id END AS csid
+    FROM quackie_stack_lines(src, subagents := subagents, only_rt := 'agy') l
+    WHERE l.rt = 'agy' AND l.j IS NOT NULL
+), kept AS (
+    -- the compact file is the record: a full file gives no events when the compact file of its folder
+    -- is in the input too. Here, not in quackie_stack_lines: there it cost every file a second read
+    SELECT * FROM ln
+    WHERE NOT ends_with(fn, '/.system_generated/logs/transcript_full.jsonl')
+       OR regexp_replace(fn, 'transcript_full\.jsonl$', 'transcript.jsonl') NOT IN (SELECT DISTINCT x.fn FROM ln x)
+), base AS (
+    SELECT *,
+           json_object('uuid', raw ->> '$.step_index', 'parentUuid', NULL, 'timestamp', raw ->> '$.created_at',
+                       'message', json_object('model', raw ->> '$.model',
+                         'usage', json_object('input_tokens', raw -> '$.input_tokens',
+                                              'output_tokens', raw -> '$.output_tokens',
+                                              'cache_read_input_tokens', raw -> '$.cache_read_tokens',
+                                              'cache_creation_input_tokens', NULL))) AS j,
+           raw -> '$.status' AS st_, raw -> '$.truncated_fields' AS tf
+    FROM kept
+), usr AS (
+    -- the cleaned request: the inner text of <USER_REQUEST>, else the content without the metadata blocks
+    SELECT *, trim(CASE WHEN regexp_matches(coalesce(raw ->> '$.content', ''), '<USER_REQUEST>.*?</USER_REQUEST>', 's')
+                        THEN regexp_extract(raw ->> '$.content', '<USER_REQUEST>(.*?)</USER_REQUEST>', 1, 's')
+                        ELSE regexp_replace(coalesce(raw ->> '$.content', ''),
+                               '<ADDITIONAL_METADATA\b[^>]*>.*?</ADDITIONAL_METADATA>|<USER_SETTINGS_CHANGE\b[^>]*>.*?</USER_SETTINGS_CHANGE>|<SYSTEM_MESSAGE\b[^>]*>.*?</SYSTEM_MESSAGE>',
+                               '', 'gs') END, E' \t\r\n') AS req
+    FROM base WHERE stype = 'USER_INPUT'
+), urec AS (
+    -- a request of only <cof-say> blocks is a peer; a USER_IMPLICIT step is the harness
+    SELECT *, CASE WHEN ssrc = 'USER_IMPLICIT' THEN 'harness'
+                   WHEN req <> '' AND trim(regexp_replace(req, '<cof-say\b[^>]*>.*?</cof-say>', '', 'gs'), E' \t\r\n') = ''
+                   THEN 'peer' ELSE 'user' END AS who
+    FROM usr
+), mrec AS (
+    SELECT *,
+           trim(coalesce(raw ->> '$.content', ''), E' \t\r\n') AS text_all,
+           trim(coalesce(raw ->> '$.thinking', ''), E' \t\r\n') AS think_all,
+           json_object('model', raw ->> '$.model', 'input_tokens', raw -> '$.input_tokens',
+                       'output_tokens', raw -> '$.output_tokens', 'cache_read_tokens', raw -> '$.cache_read_tokens') AS rj,
+           -- the parts, in this order: thinking, content, each tool call; an empty field gives no part
+           list_concat(
+             CASE WHEN coalesce(raw ->> '$.thinking', '') <> ''
+                  THEN [struct_pack(pk := 'thinking', k := NULL::BIGINT, c := raw ->> '$.thinking', a := NULL::JSON, nm := NULL::VARCHAR)] END,
+             CASE WHEN coalesce(raw ->> '$.content', '') <> ''
+                  THEN [struct_pack(pk := 'message', k := NULL::BIGINT, c := raw ->> '$.content', a := NULL::JSON, nm := NULL::VARCHAR)] END,
+             list_transform(CAST(raw -> '$.tool_calls' AS JSON[]), lambda x, k: struct_pack(pk := 'tool_call', k := (k - 1)::BIGINT,
+                            c := NULL::VARCHAR, a := x -> '$.args', nm := x ->> '$.name'))) AS parts
+    FROM base WHERE stype = 'PLANNER_RESPONSE'
+), mpart AS (
+    SELECT *, unnest(parts) AS part, generate_subscripts(parts, 1) - 1 AS i FROM mrec
+), mdec AS (
+    -- input: each string value of args that is JSON text, parsed; args keeps the raw object
+    SELECT *, CASE WHEN json_type(part.a) = 'OBJECT' THEN
+                map_from_entries(list_transform(map_entries(CAST(part.a AS MAP(VARCHAR, JSON))), lambda e: struct_pack(key := e.key,
+                  value := CASE WHEN json_type(e.value) = 'VARCHAR' AND json_valid(e.value ->> '$') THEN (e.value ->> '$')::JSON
+                                ELSE e.value END)))::JSON
+                ELSE part.a END AS dec
+    FROM mpart
+), ev AS (
+    -- user steps
+    SELECT fn, sid, source_seq, source_offset, 0::BIGINT AS source_part, j,
+           CASE WHEN who = 'user' THEN 'turn' ELSE 'run' END AS trig,
+           who AS actor, 'message' AS kind, NULL::VARCHAR AS tool, NULL::VARCHAR AS call_id, 'markdown' AS format,
+           raw ->> '$.content' AS content,
+           json_object('status', st_, 'truncated_fields', tf, 'request', req)::VARCHAR AS data,
+           CASE WHEN ssrc = 'USER_EXPLICIT' AND req <> '' THEN csid || ':' || source_offset END AS cof_doc_id,
+           NULL::VARCHAR AS mid
+    FROM urec
+    UNION ALL
+    -- model steps: thinking, content and tool calls
+    SELECT fn, sid, source_seq, source_offset, (i * 1000)::BIGINT, j, NULL, 'agent', part.pk, part.nm,
+           CASE WHEN part.pk = 'tool_call' THEN (raw ->> '$.step_index') || '.' || part.k END,
+           CASE part.pk WHEN 'message' THEN 'markdown' WHEN 'thinking' THEN 'text' ELSE 'json' END,
+           part.c,
+           CASE WHEN part.pk = 'tool_call'
+                  THEN json_object('input', dec, 'args', part.a, 'record', CASE WHEN i = 0 THEN rj END,
+                                   'status', CASE WHEN i = 0 THEN st_ END, 'truncated_fields', CASE WHEN i = 0 THEN tf END)::VARCHAR
+                WHEN i = 0 THEN json_object('record', rj, 'status', st_, 'truncated_fields', tf)::VARCHAR END,
+           -- cof's agy adapter: content, else thinking; #tu<k> counts tool calls only
+           CASE WHEN part.pk = 'message' AND text_all <> '' THEN csid || ':' || source_offset
+                WHEN part.pk = 'thinking' AND text_all = '' AND think_all <> '' THEN csid || ':' || source_offset
+                WHEN part.pk = 'tool_call'
+                     AND (coalesce(part.nm, '') <> ''
+                          OR coalesce(part.a::VARCHAR, 'null') NOT IN ('null', '{}', '[]', '""', '0', 'false'))
+                  THEN csid || ':' || source_offset || '#tu' || part.k
+           END,
+           'step-' || source_seq
+    FROM mdec
+    UNION ALL
+    -- tool results: GENERIC steps, and typed steps that pair with a call of their tool. A GENERIC step
+    -- is a result also when its file has no pairing (no line starts with {"step_index":)
+    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'tool', 'tool_result',
+           CASE WHEN ap.res THEN ap.tool END, CASE WHEN ap.res THEN ap.cid END, 'text',
+           coalesce(raw ->> '$.content', raw ->> '$.error'),
+           json_object('status', st_, 'truncated_fields', tf, 'error', raw -> '$.error',
+                       'paired', CASE WHEN ap.res AND ap.cid IS NOT NULL THEN 'order' END,
+                       'type', CASE WHEN stype <> 'GENERIC' THEN stype END)::VARCHAR,
+           CASE WHEN stype = 'GENERIC' AND ssrc = 'MODEL' AND trim(coalesce(raw ->> '$.content', ''), E' \t\r\n') <> ''
+                THEN csid || ':' || source_offset END,
+           NULL
+    FROM base WHERE ap.res OR stype = 'GENERIC'
+    UNION ALL
+    -- a system message ("not actually sent by the user") opens a run
+    SELECT fn, sid, source_seq, source_offset, 0, j, 'run', 'harness', 'message', NULL, NULL, 'markdown', raw ->> '$.content',
+           json_object('status', st_, 'truncated_fields', tf)::VARCHAR, NULL, NULL
+    FROM base WHERE stype = 'SYSTEM_MESSAGE'
+    UNION ALL
+    -- a checkpoint is a compaction; its token counts stay in data
+    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'harness', 'compaction', NULL, NULL, 'markdown', raw ->> '$.content',
+           json_object('status', st_, 'truncated_fields', tf, 'input_tokens', raw -> '$.input_tokens',
+                       'output_tokens', raw -> '$.output_tokens', 'cache_read_tokens', raw -> '$.cache_read_tokens')::VARCHAR,
+           NULL, NULL
+    FROM base WHERE stype = 'CHECKPOINT'
+    UNION ALL
+    -- harness errors
+    SELECT fn, sid, source_seq, source_offset, 0, j, NULL, 'harness', 'error', NULL, NULL, 'text',
+           coalesce(raw ->> '$.content', raw ->> '$.error'),
+           json_object('status', st_, 'error', raw -> '$.error')::VARCHAR, NULL, NULL
+    FROM base WHERE stype = 'ERROR_MESSAGE'
+)
+SELECT ev.*, 'agy' AS runtime FROM ev
+)SQL";
+
 static const char *EVENTS_SQL = R"SQL(
 WITH files AS (
     -- the runtime of each file; a file that no reader can read raises, before any event is read
@@ -546,11 +749,12 @@ WITH files AS (
     FROM read_session_ledger(src, subagents := subagents) r GROUP BY r.filename
 ), checked AS MATERIALIZED (
     -- MATERIALIZED, and the check in the select list: a filter on rt must not skip the check
-    SELECT fn, rt, CASE WHEN runtime NOT IN ('auto', 'claude-code', 'pi')
+    SELECT fn, rt, CASE WHEN runtime NOT IN ('auto', 'claude-code', 'pi', 'agy')
+                 -- the list keeps its a9e0233 text: test/sql/detect.test pins it (departure d)
                  THEN error('quackie_stack: unsupported runtime ' || runtime || ' (runtimes: auto, claude-code, pi)')
                WHEN rt IS NULL
-                 THEN error('quackie_stack: no runtime matches ' || fn || ' (runtimes: claude-code, pi; agy is detected but not read)')
-               WHEN rt NOT IN ('claude-code', 'pi')
+                 THEN error('quackie_stack: no runtime matches ' || fn || ' (runtimes: claude-code, pi, agy)')
+               WHEN rt NOT IN ('claude-code', 'pi', 'agy')
                  THEN error('quackie_stack: unsupported runtime ' || rt || ' (detected in ' || fn || ')')
                WHEN runtime <> 'auto' AND rt <> runtime
                  THEN error('quackie_stack: unsupported runtime ' || runtime || ' for the ' || rt || ' file ' || fn)
@@ -562,6 +766,9 @@ WITH files AS (
     UNION ALL BY NAME
     SELECT p.* FROM quackie_stack_ev_pi(src, subagents := subagents) p
     WHERE p.fn IN (SELECT fn FROM checked WHERE ok AND rt = 'pi')
+    UNION ALL BY NAME
+    SELECT a.* FROM quackie_stack_ev_agy(src, subagents := subagents) a
+    WHERE a.fn IN (SELECT fn FROM checked WHERE ok AND rt = 'agy')
     UNION ALL BY NAME
     -- no rows: it makes the check run for every file, also when no front gives a row
     SELECT fn FROM checked WHERE NOT ok
@@ -614,7 +821,9 @@ WITH rl AS MATERIALIZED (
                     arg_max(j ->> '$.aiTitle', source_seq) FILTER (record_type = 'ai-title')) END AS title,
            -- a pi fork names its parent file in the header
            arg_min(j ->> '$.parentSession', source_seq) FILTER (rt = 'pi' AND record_type = 'session') AS parent_file,
-           min(j ->> '$.timestamp') AS started_at, max(j ->> '$.timestamp') AS ended_at,
+           -- agy steps have created_at, not timestamp
+           min(CASE WHEN rt = 'agy' THEN j ->> '$.created_at' ELSE j ->> '$.timestamp' END) AS started_at,
+           max(CASE WHEN rt = 'agy' THEN j ->> '$.created_at' ELSE j ->> '$.timestamp' END) AS ended_at,
            arg_min(j ->> '$.cwd', source_seq) AS cwd,
            arg_max(j ->> '$.gitBranch', source_seq) AS git_branch,
            count(*) FILTER (disposition = 'unknown') AS unknown_records,
@@ -646,6 +855,9 @@ SELECT s.sid AS session_id, s.rt AS runtime,
 FROM s
 LEFT JOIN meta m ON m.fn = s.fn
 LEFT JOIN calls c ON c.call_id = m.mj ->> '$.toolUseId'
+-- agy: a full file is not a session of its own when the compact file of its folder is in the input
+WHERE NOT (s.rt = 'agy' AND ends_with(s.fn, '/.system_generated/logs/transcript_full.jsonl')
+           AND regexp_replace(s.fn, 'transcript_full\.jsonl$', 'transcript.jsonl') IN (SELECT y.fn FROM s y))
 ORDER BY s.fn
 )SQL";
 
@@ -855,7 +1067,11 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
     {DEFAULT_SCHEMA,
      "quackie_stack_lines",
      {"src", nullptr},
-     {{"subagents", "true"}, {"keep_blank", "false"}, {"all_files", "false"}, {nullptr, nullptr}},
+     {{"subagents", "true"},
+      {"keep_blank", "false"},
+      {"all_files", "false"},
+      {"only_rt", "NULL::VARCHAR"},
+      {nullptr, nullptr}},
      INTERNAL_LINES_SQL},
     {DEFAULT_SCHEMA,
      "read_session_lines",
@@ -878,6 +1094,7 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
      {{"subagents", "true"}, {nullptr, nullptr}},
      EV_CLAUDE_CODE_SQL},
     {DEFAULT_SCHEMA, "quackie_stack_ev_pi", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, EV_PI_SQL},
+    {DEFAULT_SCHEMA, "quackie_stack_ev_agy", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, EV_AGY_SQL},
     {DEFAULT_SCHEMA,
      "read_session_events",
      {"src", nullptr},

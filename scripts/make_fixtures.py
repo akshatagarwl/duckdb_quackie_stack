@@ -287,11 +287,99 @@ for k, (stem, extra) in enumerate([("no-change", {}), ("tool-change", {"toolsRem
 (PI / "records" / "--fixture--" / "2026-01-01T02-00-00-000Z_01900000-0000-7000-8000-000000000003.jsonl").write_bytes(
     b'{"type": "session", "version": 3, "id": "01900000-0000-7000-8000-000000000003", "cwd": "/w"}\n\nnot json')
 
+# agy (Antigravity CLI) conversations: synthetic, key names from cof/adapters/agy.py (cof 98cc9fa) and
+# the step types and keys counted in real agy 1.5.20 logs (counts only). Every value is invented.
+AGY = PI.parent / "agy" / "brain"
+AGY_N = [0]
+
+
+def agy_step(type_, source, **kw):
+    out = {"step_index": AGY_N[0], "source": source, "type": type_, "status": "DONE",
+           "created_at": f"2026-01-02T00:{AGY_N[0] // 60:02d}:{AGY_N[0] % 60:02d}Z"}
+    AGY_N[0] += 1
+    out.update(kw)
+    return out
+
+
+def agy_call(name, **args):
+    # agy writes each args value as JSON text inside a string
+    return {"name": name, "args": {k: json.dumps(v) for k, v in args.items()}}
+
+
+def agy_tokens(i, o, r):
+    return {"input_tokens": i, "output_tokens": o, "cache_read_tokens": r}
+
+
+def agy_file(cid, name, steps):
+    write(AGY / f"00000000-0000-4000-8000-00000000000{cid}" / ".system_generated" / "logs" / name, steps)
+
+
+META = "<ADDITIONAL_METADATA>\ncwd: /work/agy\n</ADDITIONAL_METADATA>"
+
+
+def agy_conv1(full):
+    AGY_N[0] = 0
+    sub_out = "Sub-agent says: 2 files." + (" Counted a.txt and b.txt." if full else "")
+    return [
+        agy_step("USER_INPUT", "USER_EXPLICIT", content=f"<USER_REQUEST>\nPlease **list** files 🦆\n</USER_REQUEST>\n{META}"),
+        agy_step("PLANNER_RESPONSE", "MODEL", thinking="I will look.", content="I run **two** calls.",
+                 tool_calls=[agy_call("run_command", CommandLine="ls -la", Cwd="/work/agy"),
+                             agy_call("view_file", AbsolutePath="/x/a.txt")],
+                 model="model-g", **agy_tokens(10, 20, 100)),
+        agy_step("GENERIC", "MODEL", content="a.txt\nb.txt"),
+        agy_step("GENERIC", "MODEL", content="Encountered error in tool execution: file not found"),
+        agy_step("PLANNER_RESPONSE", "MODEL", thinking="Two files.", model="model-g", **agy_tokens(11, 5, 100)),
+        agy_step("PLANNER_RESPONSE", "MODEL", content="Done. Two files.", model="model-g", **agy_tokens(12, 4, 100)),
+        # a peer: the request is only a <cof-say> block
+        agy_step("USER_INPUT", "USER_EXPLICIT",
+                 content='<USER_REQUEST>\n<cof-say as="cli" from="peer-a">hi from peer</cof-say>\n</USER_REQUEST>'),
+        agy_step("PLANNER_RESPONSE", "MODEL",
+                 tool_calls=[agy_call("run_command", CommandLine="sleep 9"), agy_call("view_file", AbsolutePath="/x/b.txt"),
+                             agy_call("grep_search", Query="todo")], **agy_tokens(13, 6, 100)),
+        agy_step("GENERIC", "MODEL", status="RUNNING", content="Tool is running in the background."),
+        # turn 2 interrupts the block: the last two calls get no result
+        agy_step("USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nStop and read the file\n</USER_REQUEST>"),
+        agy_step("PLANNER_RESPONSE", "MODEL",
+                 tool_calls=[agy_call("view_file", AbsolutePath="/x/c.txt"), agy_call("list_dir", DirectoryPath="/x")],
+                 **agy_tokens(14, 7, 100)),
+        # a typed result step that matches its call pairs; one that does not match stays unknown
+        agy_step("VIEW_FILE", "MODEL", content="1: hello"),
+        agy_step("RUN_COMMAND", "MODEL", content="no call of this name"),
+        agy_step("SYSTEM_MESSAGE", "SYSTEM",
+                 content="The following is a <SYSTEM_MESSAGE> not actually sent by the user. Synthetic note."),
+        agy_step("USER_INPUT", "USER_IMPLICIT", content="Continue the task."),
+        agy_step("PLANNER_RESPONSE", "MODEL", tool_calls=[agy_call("invoke_subagent", Prompt="Count files")],
+                 **agy_tokens(15, 8, 100)),
+        agy_step("GENERIC", "MODEL", content=sub_out, **({} if full else {"truncated_fields": ["content"]})),
+        agy_step("ERROR_MESSAGE", "SYSTEM", content="Error: synthetic stream interrupted"),
+        agy_step("ERROR_MESSAGE", "SYSTEM", error="synthetic overload"),
+        agy_step("CHECKPOINT", "SYSTEM", content="# Summary\n\nFiles listed.", **agy_tokens(1, 2, 3)),
+        # turn 3: only metadata blocks, so the cleaned text is empty
+        agy_step("USER_INPUT", "USER_EXPLICIT", content=META),
+        agy_step("TASK_BOUNDARY", "SYSTEM", content="boundary"),
+        # no call before it in its block: a late result
+        agy_step("GENERIC", "MODEL", content="stray output"),
+    ]
+
+
+agy_file(1, "transcript.jsonl", agy_conv1(False))
+agy_file(1, "transcript_full.jsonl", agy_conv1(True))
+AGY_N[0] = 0
+agy_file(2, "transcript.jsonl", [agy_step("USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nCount files\n</USER_REQUEST>"),
+                                 agy_step("PLANNER_RESPONSE", "MODEL", content="2 files", **agy_tokens(3, 2, 0))])
+AGY_N[0] = 0
+agy_file(3, "transcript_full.jsonl", [agy_step("USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nHello\n</USER_REQUEST>"),
+                                      agy_step("PLANNER_RESPONSE", "MODEL", content="Hi", **agy_tokens(1, 1, 0))])
+
 # runtime detection, one file per case
 DET = PI.parent / "detect"
 DET.mkdir(parents=True, exist_ok=True)
 for name, body in {
-    "agy.jsonl": b'{"step_index": 0, "source": "user"}\n',  # agy (Antigravity): detected, not read yet
+    "agy.jsonl": b'{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"}\n',  # agy (Antigravity)
+    "agy-blank-first.jsonl": b'\n{"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"}\n',
+    "agy-mixed.jsonl": b'{"type": "user", "uuid": "u1", "message": {"role": "user", "content": "hi"}}\n'
+                       b'{"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "ok"}\n',
+    "not-agy.jsonl": b'{"step_index": 1, "source": "web"}\n',  # step_index and source, but not an agy step
     "last-prompt.jsonl": b'{"type": "last-prompt", "lastPrompt": "x", "sessionId": "s"}\n',  # Claude Code, no message
     "empty.jsonl": b'',
     "blank.jsonl": b'\n  \n\n',

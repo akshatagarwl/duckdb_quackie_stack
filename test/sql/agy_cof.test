@@ -1,0 +1,22 @@
+# name: test/sql/agy_cof.test
+# description: agy adapter: cof_doc_id equals the keys of cof's agy adapter
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+# The expected keys come from congress-of-floaters 794763f (cof/adapters/agy.py equal to 98cc9fa),
+# iter_message_docs, run once over this synthetic file with sid = its folder id. No real log is read.
+query T
+SELECT list(DISTINCT replace(cof_doc_id, '00000000-0000-4000-8000-000000000001:', '') ORDER BY replace(cof_doc_id, '00000000-0000-4000-8000-000000000001:', ''))::VARCHAR
+FROM read_session_events('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl') WHERE cof_doc_id IS NOT NULL;
+----
+[0, 1017, 1250, 1488, 1717#tu0, 1717#tu1, 1717#tu2, 2106, 2270, 2463#tu0, 2463#tu1, 260, 260#tu0, 260#tu1, 3456#tu0, 3728, 4798, 700, 839]
+
+# every key starts with the folder id
+query I
+SELECT count(*) FROM read_session_events('test/data/agy/brain/00000000-0000-4000-8000-000000000001/.system_generated/logs/transcript.jsonl')
+WHERE cof_doc_id IS NOT NULL AND NOT starts_with(cof_doc_id, '00000000-0000-4000-8000-000000000001:');
+----
+0

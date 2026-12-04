@@ -1,0 +1,14 @@
+# name: test/sql/agy_sessions.test
+# description: agy adapter: read_session_list gives start and end from created_at; title, cwd and parent stay NULL
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+query TTTTTTTTTII
+SELECT right(session_id, 4), runtime, title, parent_session_id, parent_call_id, agent_type, cwd, started_at, ended_at, unknown_records, invalid_records
+FROM read_session_list('test/data/agy/brain/*/.system_generated/logs/transcript.jsonl') ORDER BY session_id;
+----
+0001	agy	NULL	NULL	NULL	NULL	NULL	2026-01-02T00:00:00Z	2026-01-02T00:00:22Z	2	0
+0002	agy	NULL	NULL	NULL	NULL	NULL	2026-01-02T00:00:00Z	2026-01-02T00:00:01Z	0	0

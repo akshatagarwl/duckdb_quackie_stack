@@ -1,0 +1,18 @@
+# name: test/sql/agy_records.test
+# description: agy adapter: read_session_records rebuilds the agy files byte for byte (a guard: the line layer is runtime-free)
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/agy/brain/*/.system_generated/logs/*.jsonl';
+
+query II
+SELECT count(*), count(*) FILTER (rebuilt.h = md5(t.content))
+FROM read_text(getvariable('p')) t
+LEFT JOIN (SELECT filename, md5(string_agg(record || CASE WHEN has_newline THEN chr(10) ELSE '' END, '' ORDER BY source_seq)) AS h
+           FROM read_session_records(getvariable('p')) GROUP BY filename) rebuilt ON rebuilt.filename = t.filename;
+----
+4	4
