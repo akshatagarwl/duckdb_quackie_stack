@@ -6,17 +6,20 @@ require quackie_stack
 
 require json
 
-# read_session_events keeps the definition of da740da: its tail now comes from a C++ constant that the
-# opencode entry shares. The md5 pins the whole rendered definition, so an edit of the tail fails here
-query TI
-SELECT md5(macro_definition), length(macro_definition) FROM duckdb_functions() WHERE function_name = 'read_session_events';
-----
-6d8a258e7599f3b06528dd5a547ddbd3	3162
+# read_session_events and read_session keep their da740da definitions: their texts are now joined from
+# C++ constants that the opencode entries share. The include creates ref_ macros from the da740da bodies;
+# one parser and one printer render both sides, so the comparison holds on every platform and fails on an
+# edit of either text
+include test/data/guard/da740da_session_macros.slt
 
-query TI
-SELECT md5(macro_definition), length(macro_definition) FROM duckdb_functions() WHERE function_name = 'read_session';
+query TT
+SELECT a.function_name, a.macro_definition = r.macro_definition
+FROM duckdb_functions() a JOIN duckdb_functions() r ON r.function_name = 'ref_' || a.function_name
+WHERE a.function_name IN ('read_session_events', 'read_session')
+ORDER BY ALL;
 ----
-49f051188eb8c2c941e03367b50ac880	12826
+read_session	true
+read_session_events	true
 
 # a database is not JSONL: read_text refuses it, as before (the README names read_opencode_events)
 statement error

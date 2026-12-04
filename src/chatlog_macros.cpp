@@ -750,9 +750,11 @@ SELECT ev.*, 'agy' AS runtime FROM ev
 )SQL";
 
 // The shared tail of read_session_events and read_opencode_events: usage, seq, turns, runs, the startup
-// flag and the event columns. It is a string literal (a macro), so that each entry is one literal and
-// read_session_events keeps the text it had at da740da (test/sql/opencode_guard.test pins its md5).
-#define QS_EVENTS_TAIL R"SQL(), usage AS (
+// flag and the event columns. read_session_events keeps the text it had at da740da: test/sql/opencode_guard.test
+// compares it with that text. No raw string sits in a #define: a preprocessor may treat a raw string in a macro
+// body unlike the compiler does (the c9bda52 read_session rendered differently on windows_amd64), so the
+// texts are joined at static initialization instead.
+static const char *EVENTS_TAIL = R"SQL(), usage AS (
     -- one row per model message: its last record has the final counts
     SELECT fn, mid, arg_max(j, source_seq) AS lj, min(source_seq * 1000000 + source_part) AS first_key
     FROM ev WHERE mid IS NOT NULL GROUP BY fn, mid
@@ -782,9 +784,9 @@ SELECT f.sid AS session_id, f.runtime, f.seq, f.sid || ':' || f.seq || '#' || f.
 FROM flagged f
 LEFT JOIN usage u ON u.fn = f.fn AND u.mid = f.mid AND u.first_key = f.source_seq * 1000000 + f.source_part
 ORDER BY f.fn, f.seq
-)SQL"
+)SQL";
 
-static const char *EVENTS_SQL = R"SQL(
+static const char *EVENTS_HEAD = R"SQL(
 WITH files AS (
     -- the runtime of each file; a file that no reader can read raises, before any event is read
     SELECT r.filename AS fn, any_value(r.runtime) AS rt
@@ -814,7 +816,8 @@ WITH files AS (
     UNION ALL BY NAME
     -- no rows: it makes the check run for every file, also when no front gives a row
     SELECT fn FROM checked WHERE NOT ok
-)SQL" QS_EVENTS_TAIL;
+)SQL";
+static const std::string EVENTS_SQL = std::string(EVENTS_HEAD) + EVENTS_TAIL;
 
 static const char *SESSIONS_SQL = R"SQL(
 WITH rl AS MATERIALIZED (
@@ -873,14 +876,16 @@ WHERE NOT (s.rt = 'agy' AND ends_with(s.fn, '/.system_generated/logs/transcript_
 ORDER BY s.fn
 )SQL";
 
-// read_session and read_opencode_session: one text, with the two entries it reads as parameters
-#define QS_BLOCKS_SQL(EVENTS, LIST) R"SQL(
+// read_session and read_opencode_session: one text in three parts, joined around the two entries it reads
+static const char *BLOCKS_HEAD = R"SQL(
 WITH e AS MATERIALIZED (
     SELECT x.* EXCLUDE (filename), x.filename AS fn
-    FROM )SQL" EVENTS R"SQL( x
+    FROM )SQL";
+static const char *BLOCKS_MID = R"SQL( x
 ), sess AS (
     SELECT y.* EXCLUDE (filename), y.filename AS fn
-    FROM )SQL" LIST R"SQL( y
+    FROM )SQL";
+static const char *BLOCKS_TAIL = R"SQL( y
     WHERE y.filename IN (SELECT e.fn FROM e)
 ), opener AS (
     SELECT fn, turn, min(source_seq) AS source_seq FROM e WHERE trigger = 'turn' AND turn IS NOT NULL GROUP BY fn, turn
@@ -1069,11 +1074,15 @@ SELECT COLUMNS(lambda col: filename OR col <> 'filename')
 FROM (SELECT o.kind, o.element_type, o.content, o.level, o.encoding, o.attributes, o.element_order, o.fn AS filename
       FROM ordered o) final
 ORDER BY ALL
-)SQL"
+)SQL";
 
-static const char *BLOCKS_SQL = QS_BLOCKS_SQL("read_session_events(src, runtime := runtime, subagents := subagents)", "read_session_list(src, subagents := subagents)");
-static const char *OC_BLOCKS_SQL = QS_BLOCKS_SQL("read_opencode_events(db, subagents := subagents)",
-                                                  "read_opencode_list(db, subagents := subagents)");
+static std::string BlocksSql(const char *events, const char *list) {
+	return std::string(BLOCKS_HEAD) + events + BLOCKS_MID + list + BLOCKS_TAIL;
+}
+static const std::string BLOCKS_SQL = BlocksSql("read_session_events(src, runtime := runtime, subagents := subagents)",
+                                                "read_session_list(src, subagents := subagents)");
+static const std::string OC_BLOCKS_SQL =
+    BlocksSql("read_opencode_events(db, subagents := subagents)", "read_opencode_list(db, subagents := subagents)");
 
 // opencode keeps its sessions in one sqlite database. read_text cannot read it and sqlite_scan takes no
 // glob and binds at call time, so opencode has its own entries, read live through the sqlite extension:
@@ -1259,10 +1268,11 @@ WITH ln AS MATERIALIZED (
 SELECT ev.*, 'opencode' AS runtime FROM ev
 )SQL";
 
-static const char *OC_EVENTS_SQL = R"SQL(
+static const char *OC_EVENTS_HEAD = R"SQL(
 WITH ev AS (
     SELECT o.* FROM quackie_stack_ev_opencode(db, subagents := subagents) o
-)SQL" QS_EVENTS_TAIL;
+)SQL";
+static const std::string OC_EVENTS_SQL = std::string(OC_EVENTS_HEAD) + EVENTS_TAIL;
 
 static const char *OC_SESSIONS_SQL = R"SQL(
 WITH l AS MATERIALIZED (
@@ -1324,7 +1334,7 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
      "read_session_events",
      {"src", nullptr},
      {{"runtime", "'auto'"}, {"subagents", "true"}, {nullptr, nullptr}},
-     EVENTS_SQL},
+     EVENTS_SQL.c_str()},
     {DEFAULT_SCHEMA, "read_session_list", {"src", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, SESSIONS_SQL},
     {DEFAULT_SCHEMA,
      "read_session",
@@ -1334,7 +1344,7 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
       {"parse_messages", "['user', 'agent']"},
       {"filename", "true"},
       {nullptr, nullptr}},
-     BLOCKS_SQL},
+     BLOCKS_SQL.c_str()},
     {DEFAULT_SCHEMA, "quackie_stack_opencode_records", {"db", nullptr}, {{nullptr, nullptr}}, OC_RECORDS_SQL},
     {DEFAULT_SCHEMA,
      "quackie_stack_opencode_lines",
@@ -1355,7 +1365,7 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
      "read_opencode_events",
      {"db", nullptr},
      {{"subagents", "true"}, {nullptr, nullptr}},
-     OC_EVENTS_SQL},
+     OC_EVENTS_SQL.c_str()},
     {DEFAULT_SCHEMA,
      "read_opencode_list",
      {"db", nullptr},
@@ -1365,7 +1375,7 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
      "read_opencode_session",
      {"db", nullptr},
      {{"subagents", "true"}, {"parse_messages", "['user', 'agent']"}, {"filename", "true"}, {nullptr, nullptr}},
-     OC_BLOCKS_SQL},
+     OC_BLOCKS_SQL.c_str()},
 };
 
 void RegisterChatlogMacros(ExtensionLoader &loader) {
