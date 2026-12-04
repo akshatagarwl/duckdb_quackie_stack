@@ -23,6 +23,13 @@
 //                                  result pairing) per line
 //   quackie_stack_cc_disposition   (scalar) the Claude Code disposition of one record
 //
+// opencode is a sqlite database, read live through the sqlite extension by its own entries:
+// read_opencode_ledger, read_opencode_events, read_opencode_list and read_opencode_session (db). Internal:
+//
+//   quackie_stack_opencode_records   the fence: named columns of session, project, message and part
+//   quackie_stack_opencode_lines     those records per session, in order, with filename <db>#<session id>
+//   quackie_stack_ev_opencode        opencode parts to event rows
+//
 // The runtime of a file is detected per file (quackie_stack_lines): pi when line 1 is a
 // {"type": "session"} header; agy when a record has step_index, a string type and an agy source;
 // claude-code when a record has type, uuid and message, or when every record is one the
@@ -742,6 +749,41 @@ WITH ln AS MATERIALIZED (
 SELECT ev.*, 'agy' AS runtime FROM ev
 )SQL";
 
+// The shared tail of read_session_events and read_opencode_events: usage, seq, turns, runs, the startup
+// flag and the event columns. It is a string literal (a macro), so that each entry is one literal and
+// read_session_events keeps the text it had at da740da (test/sql/opencode_guard.test pins its md5).
+#define QS_EVENTS_TAIL R"SQL(), usage AS (
+    -- one row per model message: its last record has the final counts
+    SELECT fn, mid, arg_max(j, source_seq) AS lj, min(source_seq * 1000000 + source_part) AS first_key
+    FROM ev WHERE mid IS NOT NULL GROUP BY fn, mid
+), numbered AS (
+    SELECT *, row_number() OVER (PARTITION BY fn ORDER BY source_seq, source_part) AS seq FROM ev
+), turned AS (
+    SELECT *, count(*) FILTER (trig = 'turn') OVER (PARTITION BY fn ORDER BY seq) AS tn FROM numbered
+), ran AS (
+    SELECT *, count(*) FILTER (trig = 'run') OVER (PARTITION BY fn, tn ORDER BY seq) AS rn FROM turned
+), flagged AS (
+    SELECT *, kind IN ('system_prompt', 'skill_list')
+              AND row_number() OVER (PARTITION BY fn, kind ORDER BY seq) = 1 AS startup
+    FROM ran
+)
+SELECT f.sid AS session_id, f.runtime, f.seq, f.sid || ':' || f.seq || '#' || f.source_part AS doc_id,
+       f.j ->> '$.uuid' AS source_id, f.source_seq, f.source_part, f.source_offset,
+       f.j ->> '$.parentUuid' AS parent_source_id, f.j ->> '$.timestamp' AS ts,
+       CASE WHEN f.startup OR f.tn = 0 THEN NULL ELSE f.tn END AS turn,
+       CASE WHEN f.startup THEN NULL WHEN f.tn = 0 THEN nullif(f.rn, 0) ELSE f.rn END AS run,
+       f.trig AS trigger, f.actor, f.kind, f.tool, f.call_id, f.format, f.content, f.data,
+       u.lj ->> '$.message.model' AS model,
+       try_cast(u.lj ->> '$.message.usage.input_tokens' AS BIGINT) AS tokens_input,
+       try_cast(u.lj ->> '$.message.usage.output_tokens' AS BIGINT) AS tokens_output,
+       try_cast(u.lj ->> '$.message.usage.cache_read_input_tokens' AS BIGINT) AS tokens_cache_read,
+       try_cast(u.lj ->> '$.message.usage.cache_creation_input_tokens' AS BIGINT) AS tokens_cache_write,
+       f.cof_doc_id, f.fn AS filename
+FROM flagged f
+LEFT JOIN usage u ON u.fn = f.fn AND u.mid = f.mid AND u.first_key = f.source_seq * 1000000 + f.source_part
+ORDER BY f.fn, f.seq
+)SQL"
+
 static const char *EVENTS_SQL = R"SQL(
 WITH files AS (
     -- the runtime of each file; a file that no reader can read raises, before any event is read
@@ -772,37 +814,7 @@ WITH files AS (
     UNION ALL BY NAME
     -- no rows: it makes the check run for every file, also when no front gives a row
     SELECT fn FROM checked WHERE NOT ok
-), usage AS (
-    -- one row per model message: its last record has the final counts
-    SELECT fn, mid, arg_max(j, source_seq) AS lj, min(source_seq * 1000000 + source_part) AS first_key
-    FROM ev WHERE mid IS NOT NULL GROUP BY fn, mid
-), numbered AS (
-    SELECT *, row_number() OVER (PARTITION BY fn ORDER BY source_seq, source_part) AS seq FROM ev
-), turned AS (
-    SELECT *, count(*) FILTER (trig = 'turn') OVER (PARTITION BY fn ORDER BY seq) AS tn FROM numbered
-), ran AS (
-    SELECT *, count(*) FILTER (trig = 'run') OVER (PARTITION BY fn, tn ORDER BY seq) AS rn FROM turned
-), flagged AS (
-    SELECT *, kind IN ('system_prompt', 'skill_list')
-              AND row_number() OVER (PARTITION BY fn, kind ORDER BY seq) = 1 AS startup
-    FROM ran
-)
-SELECT f.sid AS session_id, f.runtime, f.seq, f.sid || ':' || f.seq || '#' || f.source_part AS doc_id,
-       f.j ->> '$.uuid' AS source_id, f.source_seq, f.source_part, f.source_offset,
-       f.j ->> '$.parentUuid' AS parent_source_id, f.j ->> '$.timestamp' AS ts,
-       CASE WHEN f.startup OR f.tn = 0 THEN NULL ELSE f.tn END AS turn,
-       CASE WHEN f.startup THEN NULL WHEN f.tn = 0 THEN nullif(f.rn, 0) ELSE f.rn END AS run,
-       f.trig AS trigger, f.actor, f.kind, f.tool, f.call_id, f.format, f.content, f.data,
-       u.lj ->> '$.message.model' AS model,
-       try_cast(u.lj ->> '$.message.usage.input_tokens' AS BIGINT) AS tokens_input,
-       try_cast(u.lj ->> '$.message.usage.output_tokens' AS BIGINT) AS tokens_output,
-       try_cast(u.lj ->> '$.message.usage.cache_read_input_tokens' AS BIGINT) AS tokens_cache_read,
-       try_cast(u.lj ->> '$.message.usage.cache_creation_input_tokens' AS BIGINT) AS tokens_cache_write,
-       f.cof_doc_id, f.fn AS filename
-FROM flagged f
-LEFT JOIN usage u ON u.fn = f.fn AND u.mid = f.mid AND u.first_key = f.source_seq * 1000000 + f.source_part
-ORDER BY f.fn, f.seq
-)SQL";
+)SQL" QS_EVENTS_TAIL;
 
 static const char *SESSIONS_SQL = R"SQL(
 WITH rl AS MATERIALIZED (
@@ -861,13 +873,14 @@ WHERE NOT (s.rt = 'agy' AND ends_with(s.fn, '/.system_generated/logs/transcript_
 ORDER BY s.fn
 )SQL";
 
-static const char *BLOCKS_SQL = R"SQL(
+// read_session and read_opencode_session: one text, with the two entries it reads as parameters
+#define QS_BLOCKS_SQL(EVENTS, LIST) R"SQL(
 WITH e AS MATERIALIZED (
     SELECT x.* EXCLUDE (filename), x.filename AS fn
-    FROM read_session_events(src, runtime := runtime, subagents := subagents) x
+    FROM )SQL" EVENTS R"SQL( x
 ), sess AS (
     SELECT y.* EXCLUDE (filename), y.filename AS fn
-    FROM read_session_list(src, subagents := subagents) y
+    FROM )SQL" LIST R"SQL( y
     WHERE y.filename IN (SELECT e.fn FROM e)
 ), opener AS (
     SELECT fn, turn, min(source_seq) AS source_seq FROM e WHERE trigger = 'turn' AND turn IS NOT NULL GROUP BY fn, turn
@@ -1056,6 +1069,218 @@ SELECT COLUMNS(lambda col: filename OR col <> 'filename')
 FROM (SELECT o.kind, o.element_type, o.content, o.level, o.encoding, o.attributes, o.element_order, o.fn AS filename
       FROM ordered o) final
 ORDER BY ALL
+)SQL"
+
+static const char *BLOCKS_SQL = QS_BLOCKS_SQL("read_session_events(src, runtime := runtime, subagents := subagents)", "read_session_list(src, subagents := subagents)");
+static const char *OC_BLOCKS_SQL = QS_BLOCKS_SQL("read_opencode_events(db, subagents := subagents)",
+                                                  "read_opencode_list(db, subagents := subagents)");
+
+// opencode keeps its sessions in one sqlite database. read_text cannot read it and sqlite_scan takes no
+// glob and binds at call time, so opencode has its own entries, read live through the sqlite extension:
+// read_opencode_events, read_opencode_ledger, read_opencode_list and read_opencode_session.
+//
+// The fence. This is the only macro that reads the database. Each SELECT names one table by a string
+// literal and names its columns: session, project, message and part, and no other table. No *, no ATTACH
+// (an attach would show every table to the caller's later queries). Not read: share_url, permission,
+// revert, metadata and the summary columns of session; the account, control_account, credential and
+// session_share tables. test/sql/opencode_fence.test checks the definition and every output column.
+static const char *OC_RECORDS_SQL = R"SQL(
+SELECT 'session' AS oc_table, s.id AS oc_session, s.id AS id, NULL::VARCHAR AS message_id, s.time_created AS time_created,
+       json_object('parent_id', s.parent_id, 'project_id', s.project_id, 'directory', s.directory, 'title', s.title,
+                   'version', s.version, 'agent', s.agent, 'time_created', s.time_created,
+                   'time_updated', s.time_updated, 'time_archived', s.time_archived)::VARCHAR AS data
+FROM sqlite_scan(db, 'session') s
+UNION ALL
+SELECT 'project', s.id, p.id, NULL, p.time_created, json_object('worktree', p.worktree, 'name', p.name)::VARCHAR
+FROM sqlite_scan(db, 'session') s JOIN sqlite_scan(db, 'project') p ON p.id = s.project_id
+UNION ALL
+SELECT 'message', m.session_id, m.id, NULL, m.time_created, m.data FROM sqlite_scan(db, 'message') m
+UNION ALL
+SELECT 'part', t.session_id, t.id, t.message_id, t.time_created, t.data FROM sqlite_scan(db, 'part') t
+)SQL";
+
+// The opencode records of each session in order: the session, its project, then each message by
+// (time_created, id) followed by its parts by id. source_seq is that order. filename is <db>#<session id>:
+// the tail and read_session number and group events per filename, so it must name one session.
+static const char *OC_LINES_SQL = R"SQL(
+WITH r AS MATERIALIZED (
+    SELECT o.oc_table, o.oc_session AS sid, o.id, o.message_id, o.time_created, o.data,
+           CASE WHEN json_valid(o.data) AND json_type(o.data) = 'OBJECT' THEN o.data::JSON END AS j
+    FROM quackie_stack_opencode_records(db) o
+), keyed AS (
+    SELECT r.*, coalesce(m.time_created, r.time_created) AS mt, coalesce(r.message_id, r.id) AS mk
+    FROM r LEFT JOIN r m ON r.oc_table = 'part' AND m.oc_table = 'message' AND m.id = r.message_id
+    -- subagents := false drops a child session (one with a parent_id)
+    WHERE subagents OR r.sid NOT IN (SELECT x.sid FROM r x WHERE x.oc_table = 'session' AND x.j ->> '$.parent_id' IS NOT NULL)
+)
+SELECT db || '#' || sid AS filename, sid AS session_id,
+       row_number() OVER (PARTITION BY sid ORDER BY CASE oc_table WHEN 'session' THEN 0 WHEN 'project' THEN 1 ELSE 2 END,
+                                                    mt, mk, oc_table = 'part', id) AS source_seq,
+       oc_table, id, message_id, time_created, data, j
+FROM keyed
+)SQL";
+
+static const char *OC_LEDGER_SQL = R"SQL(
+WITH t AS (
+    SELECT l.*, CASE l.oc_table WHEN 'message' THEN l.j ->> '$.role' WHEN 'part' THEN l.j ->> '$.type' END AS st
+    FROM quackie_stack_opencode_lines(db, subagents := subagents) l
+)
+SELECT t.session_id, 'opencode' AS runtime, t.source_seq, NULL::BIGINT AS source_offset, t.id AS source_id,
+       t.oc_table AS record_type, t.st AS record_subtype,
+       CASE WHEN t.j IS NULL THEN 'invalid'
+            WHEN t.oc_table = 'part' THEN
+              CASE WHEN t.st IN ('text', 'reasoning', 'tool', 'file', 'subtask', 'compaction', 'retry') THEN 'emitted'
+                   WHEN t.st IN ('agent', 'step-start', 'step-finish', 'snapshot', 'patch') THEN 'ignored'
+                   ELSE 'unknown' END
+            WHEN t.oc_table = 'message' THEN
+              -- a message gives an event of its own only for an error or a system text
+              CASE WHEN t.st = 'assistant' AND (t.j -> '$.error') IS NOT NULL THEN 'emitted'
+                   WHEN t.st = 'user' AND json_type(t.j, '$.system') = 'VARCHAR' THEN 'emitted'
+                   WHEN t.st IN ('user', 'assistant') THEN 'ignored'
+                   ELSE 'unknown' END
+            ELSE 'ignored' END AS disposition,
+       json_object('oc_table', t.oc_table, 'id', t.id, 'session_id', t.session_id, 'message_id', t.message_id,
+                   'time_created', t.time_created, 'data', coalesce(t.j, to_json(t.data)))::VARCHAR AS record,
+       t.filename, NULL::BOOLEAN AS has_newline
+FROM t
+ORDER BY t.filename, t.source_seq
+)SQL";
+
+// The opencode front: opencode parts to event rows, in the same columns as the other fronts. j is
+// Claude-Code-shaped, as for pi, so that the shared tail reads it unchanged.
+static const char *EV_OPENCODE_SQL = R"SQL(
+WITH ln AS MATERIALIZED (
+    SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.oc_table, l.id, l.message_id, l.j
+    FROM quackie_stack_opencode_lines(db, subagents := subagents) l
+    WHERE l.j IS NOT NULL AND l.oc_table IN ('message', 'part')
+), last AS (
+    -- the last record of each message: its error event goes after its parts
+    SELECT fn, coalesce(message_id, id) AS m, max(source_seq) AS last_seq FROM ln GROUP BY ALL
+), msg AS (
+    SELECT x.fn, x.sid, x.source_seq, x.id, x.j, x.j ->> '$.role' AS role, z.last_seq,
+           json_object('uuid', x.id, 'parentUuid', x.j ->> '$.parentID',
+                       'timestamp', strftime(epoch_ms(try_cast(x.j ->> '$.time.created' AS BIGINT)), '%Y-%m-%dT%H:%M:%S.%gZ'),
+                       'message', json_object(
+                         'model', CASE WHEN x.j ->> '$.role' = 'assistant' THEN (x.j ->> '$.providerID') || '/' || (x.j ->> '$.modelID') END,
+                         'usage', json_object('input_tokens', x.j -> '$.tokens.input', 'output_tokens', x.j -> '$.tokens.output',
+                                              'cache_read_input_tokens', x.j -> '$.tokens.cache.read',
+                                              'cache_creation_input_tokens', x.j -> '$.tokens.cache.write'))) AS mj,
+           json_object('cost', x.j -> '$.cost', 'tokens_reasoning', x.j -> '$.tokens.reasoning', 'finish', x.j -> '$.finish',
+                       'summary', x.j -> '$.summary', 'mode', x.j -> '$.mode', 'agent', x.j -> '$.agent') AS rj
+    FROM ln x JOIN last z ON z.fn = x.fn AND z.m = x.id
+    WHERE x.oc_table = 'message'
+), pt AS (
+    SELECT p.fn, p.sid, p.source_seq, p.id, p.j AS pj, p.j ->> '$.type' AS ptype, m.id AS msg_id, m.role, m.rj,
+           json_merge_patch(m.mj, json_object('uuid', p.id, 'parentUuid', m.id,
+             'timestamp', strftime(epoch_ms(coalesce(try_cast(p.j ->> '$.time.start' AS BIGINT), try_cast(p.j ->> '$.state.time.start' AS BIGINT),
+                                                     try_cast(m.j ->> '$.time.created' AS BIGINT))), '%Y-%m-%dT%H:%M:%S.%gZ'))) AS j,
+           coalesce(p.j ->> '$.synthetic' = 'true', false) AS syn
+    FROM ln p JOIN msg m ON m.fn = p.fn AND m.id = p.message_id
+    WHERE p.oc_table = 'part'
+), agg AS (
+    -- per message: the text of its typed parts (for the peer rule), its first typed text part, its first event
+    SELECT fn, msg_id,
+           string_agg(pj ->> '$.text', '' ORDER BY source_seq) FILTER (ptype = 'text' AND NOT syn) AS text_all,
+           min(source_seq) FILTER (ptype = 'text') AS first_text,
+           min(source_seq) FILTER (ptype IN ('text', 'reasoning', 'tool', 'file', 'subtask', 'compaction', 'retry')) AS first_ev
+    FROM pt GROUP BY ALL
+), pa AS (
+    SELECT pt.*,
+           -- a user message of only <cof-say> blocks is a peer, the pi rule
+           CASE WHEN pt.role = 'assistant' THEN 'agent'
+                WHEN pt.syn THEN 'harness'
+                WHEN coalesce(a.text_all, '') <> ''
+                     AND trim(regexp_replace(a.text_all, '<cof-say\b[^>]*>.*?</cof-say>', '', 'gs'), E' \t\r\n') = '' THEN 'peer'
+                ELSE 'user' END AS who,
+           pt.source_seq = a.first_text AS is_first_text,
+           CASE WHEN pt.role = 'assistant' AND pt.source_seq = a.first_ev THEN pt.rj END AS rec,
+           CASE WHEN pt.role = 'assistant' THEN pt.msg_id END AS amid
+    FROM pt JOIN agg a ON a.fn = pt.fn AND a.msg_id = pt.msg_id
+), ev AS (
+    -- text: a typed user text opens a turn, a peer or a synthetic text opens a run
+    SELECT fn, sid, source_seq, NULL::BIGINT AS source_offset, 0::BIGINT AS source_part, j,
+           CASE WHEN role = 'user' AND is_first_text THEN CASE WHEN who = 'user' THEN 'turn' ELSE 'run' END END AS trig,
+           who AS actor, 'message' AS kind, NULL::VARCHAR AS tool, NULL::VARCHAR AS call_id, 'markdown' AS format,
+           pj ->> '$.text' AS content,
+           CASE WHEN rec IS NOT NULL OR syn OR pj ->> '$.ignored' = 'true'
+                THEN json_object('ignored', pj -> '$.ignored', 'synthetic', pj -> '$.synthetic', 'record', rec)::VARCHAR END AS data,
+           NULL::VARCHAR AS cof_doc_id, amid AS mid
+    FROM pa WHERE ptype = 'text'
+    UNION ALL
+    SELECT fn, sid, source_seq, NULL, 0, j, NULL, 'agent', 'thinking', NULL, NULL, 'text', pj ->> '$.text',
+           CASE WHEN rec IS NOT NULL THEN json_object('record', rec)::VARCHAR END, NULL, amid
+    FROM pa WHERE ptype = 'reasoning'
+    UNION ALL
+    -- a tool part holds the call and its result: two events, linked by opencode's callID
+    SELECT fn, sid, source_seq, NULL, 0, j, NULL, 'agent', 'tool_call', pj ->> '$.tool', pj ->> '$.callID', 'json', NULL,
+           json_object('input', pj -> '$.state.input', 'status', pj ->> '$.state.status', 'record', rec)::VARCHAR, NULL, amid
+    FROM pa WHERE ptype = 'tool'
+    UNION ALL
+    SELECT fn, sid, source_seq, NULL, 1, j, NULL, 'tool', 'tool_result', pj ->> '$.tool', pj ->> '$.callID', 'text',
+           CASE WHEN pj ->> '$.state.status' = 'error' THEN pj ->> '$.state.error' ELSE pj ->> '$.state.output' END,
+           json_object('is_error', pj ->> '$.state.status' = 'error', 'title', pj -> '$.state.title',
+                       'metadata', pj -> '$.state.metadata')::VARCHAR, NULL, amid
+    FROM pa WHERE ptype = 'tool' AND pj ->> '$.state.status' IN ('completed', 'error')
+    UNION ALL
+    -- a file: its name, else its url when that is not a data: url
+    SELECT fn, sid, source_seq, NULL, 0, j, NULL, who, 'message', NULL, NULL, 'text',
+           coalesce(pj ->> '$.filename', CASE WHEN NOT starts_with(coalesce(pj ->> '$.url', ''), 'data:') THEN pj ->> '$.url' END),
+           json_object('mime', pj -> '$.mime', 'url_kind', regexp_extract(pj ->> '$.url', '^([A-Za-z][A-Za-z0-9+.-]*):', 1),
+                       'record', rec)::VARCHAR, NULL, amid
+    FROM pa WHERE ptype = 'file'
+    UNION ALL
+    -- a subtask: the user starts a sub-agent. opencode writes no call id: the part id stands in
+    SELECT fn, sid, source_seq, NULL, 0, j, 'run', 'user', 'tool_call', 'subtask', id, 'json', NULL,
+           json_object('input', json_object('prompt', pj -> '$.prompt', 'description', pj -> '$.description',
+                                            'agent', pj -> '$.agent', 'command', pj -> '$.command'))::VARCHAR, NULL, amid
+    FROM pa WHERE ptype = 'subtask'
+    UNION ALL
+    SELECT fn, sid, source_seq, NULL, 0, j, NULL, 'harness', 'compaction', NULL, NULL, 'markdown', NULL,
+           json_object('auto', pj -> '$.auto', 'overflow', pj -> '$.overflow', 'tail_start_id', pj -> '$.tail_start_id')::VARCHAR,
+           NULL, amid
+    FROM pa WHERE ptype = 'compaction'
+    UNION ALL
+    SELECT fn, sid, source_seq, NULL, 0, j, NULL, 'harness', 'error', NULL, NULL, 'text',
+           coalesce(pj ->> '$.error.data.message', pj ->> '$.error.name'),
+           json_object('error_name', pj -> '$.error.name', 'attempt', pj -> '$.attempt')::VARCHAR, NULL, amid
+    FROM pa WHERE ptype = 'retry'
+    UNION ALL
+    -- an assistant message that ended on an error (MessageAbortedError: the user stopped it), after its parts
+    SELECT fn, sid, last_seq, NULL, 999, mj, NULL, 'harness', 'error', NULL, NULL, 'text',
+           coalesce(j ->> '$.error.data.message', j ->> '$.error.name'),
+           json_object('error_name', j -> '$.error.name', 'error', j -> '$.error')::VARCHAR, NULL, id
+    FROM msg WHERE role = 'assistant' AND (j -> '$.error') IS NOT NULL
+    UNION ALL
+    -- opencode does not store its system prompt: a user message's system text is the caller's extra part of it
+    SELECT fn, sid, source_seq, NULL, 0, mj, NULL, 'harness', 'system_prompt', NULL, NULL, 'markdown', j ->> '$.system',
+           json_object('partial', true)::VARCHAR, NULL, NULL
+    FROM msg WHERE role = 'user' AND json_type(j, '$.system') = 'VARCHAR'
+)
+SELECT ev.*, 'opencode' AS runtime FROM ev
+)SQL";
+
+static const char *OC_EVENTS_SQL = R"SQL(
+WITH ev AS (
+    SELECT o.* FROM quackie_stack_ev_opencode(db, subagents := subagents) o
+)SQL" QS_EVENTS_TAIL;
+
+static const char *OC_SESSIONS_SQL = R"SQL(
+WITH l AS MATERIALIZED (
+    SELECT * FROM read_opencode_ledger(db, subagents := subagents)
+), s AS (
+    SELECT l.filename AS fn, l.session_id AS sid, l.record::JSON -> '$.data' AS d FROM l WHERE l.record_type = 'session'
+), c AS (
+    SELECT l.filename AS fn, count(*) FILTER (l.disposition = 'unknown') AS u, count(*) FILTER (l.disposition = 'invalid') AS i
+    FROM l GROUP BY l.filename
+)
+SELECT s.sid AS session_id, 'opencode' AS runtime, s.d ->> '$.title' AS title, s.d ->> '$.parent_id' AS parent_session_id,
+       NULL::VARCHAR AS parent_call_id, CASE WHEN s.d ->> '$.parent_id' IS NOT NULL THEN s.d ->> '$.agent' END AS agent_type,
+       strftime(epoch_ms(try_cast(s.d ->> '$.time_created' AS BIGINT)), '%Y-%m-%dT%H:%M:%S.%gZ') AS started_at,
+       strftime(epoch_ms(try_cast(s.d ->> '$.time_updated' AS BIGINT)), '%Y-%m-%dT%H:%M:%S.%gZ') AS ended_at,
+       s.d ->> '$.directory' AS cwd, NULL::VARCHAR AS git_branch, c.u AS unknown_records, c.i AS invalid_records,
+       s.fn AS filename
+FROM s JOIN c ON c.fn = s.fn
+ORDER BY s.fn
 )SQL";
 // clang-format on
 
@@ -1110,6 +1335,25 @@ static const DefaultTableMacro CHATLOG_MACROS[] = {
       {"filename", "true"},
       {nullptr, nullptr}},
      BLOCKS_SQL},
+    {DEFAULT_SCHEMA, "quackie_stack_opencode_records", {"db", nullptr}, {{nullptr, nullptr}}, OC_RECORDS_SQL},
+    {DEFAULT_SCHEMA,
+     "quackie_stack_opencode_lines",
+     {"db", nullptr},
+     {{"subagents", "true"}, {nullptr, nullptr}},
+     OC_LINES_SQL},
+    {DEFAULT_SCHEMA, "read_opencode_ledger", {"db", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, OC_LEDGER_SQL},
+    {DEFAULT_SCHEMA,
+     "quackie_stack_ev_opencode",
+     {"db", nullptr},
+     {{"subagents", "true"}, {nullptr, nullptr}},
+     EV_OPENCODE_SQL},
+    {DEFAULT_SCHEMA, "read_opencode_events", {"db", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, OC_EVENTS_SQL},
+    {DEFAULT_SCHEMA, "read_opencode_list", {"db", nullptr}, {{"subagents", "true"}, {nullptr, nullptr}}, OC_SESSIONS_SQL},
+    {DEFAULT_SCHEMA,
+     "read_opencode_session",
+     {"db", nullptr},
+     {{"subagents", "true"}, {"parse_messages", "['user', 'agent']"}, {"filename", "true"}, {nullptr, nullptr}},
+     OC_BLOCKS_SQL},
 };
 
 void RegisterChatlogMacros(ExtensionLoader &loader) {

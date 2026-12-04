@@ -3,6 +3,7 @@
 quackie_stack is a DuckDB extension that reads agent session logs with SQL.
 It reads Claude Code, pi (pi-coding-agent) and agy (Antigravity CLI) logs: one JSON object per
 line, in `.jsonl` files. One query can read files of all three runtimes (see "Runtimes").
+It also reads opencode, which keeps its sessions in one sqlite database: see "opencode".
 Each function is a table macro that takes a path or a glob.
 
 The extension gives each log file four views:
@@ -281,13 +282,83 @@ one step.
   not read: they are NULL. A sub-agent is its own folder, read as its own session, and
   `subagents := false` does not remove it.
 
+### opencode
+
+opencode (1.19.6) keeps every session in one sqlite database, by default
+`~/.local/share/opencode/opencode.db`. `read_text` cannot read a database, and `sqlite_scan` takes
+one path, not a glob. So opencode has its own entries, which take the database path (`db`) and read
+it live:
+
+```sql
+INSTALL sqlite; LOAD sqlite;   -- required: the opencode entries read through the core sqlite extension
+SELECT * FROM read_opencode_events('~/.local/share/opencode/opencode.db');
+```
+
+| Entry | Same columns as |
+|---|---|
+| `read_opencode_events(db, subagents := true)` | `read_session_events` |
+| `read_opencode_ledger(db, subagents := true)` | `read_session_ledger` |
+| `read_opencode_list(db, subagents := true)` | `read_session_list` |
+| `read_opencode_session(db, subagents := true, parse_messages := ['user', 'agent'], filename := true)` | `read_session` |
+
+A database in a glob of `read_session_events` still fails with the UTF-8 error of `read_text`.
+
+- **The fence.** Only `quackie_stack_opencode_records` reads the database. Each of its SELECTs names one
+  table by a string literal and names its columns: `session`, `project`, `message` and `part`. It uses
+  no `*` and no `ATTACH`. It does not read `account`, `control_account`, `credential`,
+  `session_share`, any other table, or the `share_url`, `permission`, `revert`, `metadata` and summary
+  columns of `session`. `test/sql/opencode_fence.test` checks the definition, and searches every output
+  column of every entry for the marker values of the fixture's dummy fenced rows.
+- **v1 tables.** The entries read the v1 tables `message` and `part`, not `session_message`. Measured on
+  one 1.19.6 database: all 9 sessions had v1 rows and none had `session_message` rows.
+- `filename` is `<db>#<session id>`: one database holds many sessions, and each session is one document.
+  `source_seq` is the order of the records in the session: the session, its project, then each message
+  by `(time_created, id)`, each followed by its parts by id. `source_offset` is NULL: a row has no byte
+  offset. `source_id` is the part id (the message id for a message-level event); `parent_source_id`
+  is the message id.
+- Parts and kinds (`ignored` and `unknown` are ledger dispositions with no event):
+  - `text` gives a `message`. In a user message, the first text part opens a turn; a message of only
+    `<cof-say>` blocks is a peer and opens a run; a synthetic text (`synthetic = true`, such as the
+    "Continue if you have next steps" message after a compaction) is the harness and opens a run. An
+    ignored text is emitted with `data.ignored = true`.
+  - `reasoning` gives a `thinking`. `file` gives a `message` whose content is the file name, else the
+    url when it is not a `data:` url; `data.mime` and `data.url_kind` stay.
+  - `tool` gives a `tool_call` and, when its state is `completed` or `error`, a `tool_result` with the
+    same `call_id` (opencode's `callID`) and `tool`. A failed tool has `data.is_error = true` and no
+    `error` event. A `pending` or `running` tool has no result yet.
+  - `subtask` gives a `tool_call` with `tool = 'subtask'`, actor `user`, and the part id as
+    `call_id` (opencode writes none). It opens a run.
+  - `compaction` gives a `compaction`. `retry` gives an `error` with `data.attempt`.
+  - An assistant message with `error` gives an `error` after its parts, with `data.error_name`
+    (`MessageAbortedError` when the user stopped it). A user message with a `system` text gives a
+    `system_prompt` with `data.partial = true`: opencode does not store its full system prompt.
+  - `agent`, `step-start`, `step-finish`, `snapshot` and `patch` are `ignored`. Any other part type is
+    `unknown`. A row whose `data` is not a JSON object is `invalid`.
+- Tokens and the model come from the assistant message (`tokens.input`, `tokens.output`,
+  `tokens.cache.read`, `tokens.cache.write`; `providerID/modelID`), on its first event.
+  `tokens.reasoning`, `cost`, `finish` and `summary` are in `data.record` of that event.
+- `cof_doc_id` is NULL: cof indexes no opencode content.
+- In `read_opencode_list`, `title`, `cwd` (`directory`), `parent_session_id` (`parent_id`) and
+  `agent_type` (a child's `agent`) come from the session row; `started_at` and `ended_at` from its
+  `time_created` and `time_updated`. `parent_call_id` and `git_branch` are NULL. `subagents := false`
+  drops a session with a `parent_id`.
+- **Reading while opencode writes.** `sqlite_scan` opens the database file read-only, but opens its
+  `-wal` and `-shm` files read-write, as every WAL reader does (measured with strace). On a synthetic
+  WAL database, a writer that committed every 20 ms while reads ran back to back saw no error and no
+  wait (commit p50 0.7 ms, max 24 ms), and its WAL stayed bounded (4.3 MB, against 4.1 MB with no
+  reader). Each read holds its snapshot only while it runs (under 1 s there): a read of a much larger
+  database holds it longer, and the WAL can grow until it ends (not measured).
+
 ### Internal macros
 
 `quackie_stack_ev_claude_code`, `quackie_stack_ev_pi` and `quackie_stack_ev_agy` are internal.
 Each turns one runtime's records into event rows, before `read_session_events` numbers them.
 `quackie_stack_lines` gives the lines with the runtime of each file (and, for agy, the result
 pairing of each line), and `quackie_stack_cc_disposition` gives the Claude Code
-disposition of one record. DuckDB has no private macros, so you can call them, but their columns
+disposition of one record. For opencode, `quackie_stack_opencode_records` is the fence above,
+`quackie_stack_opencode_lines` gives the records of each session in order, and
+`quackie_stack_ev_opencode` turns the parts into event rows. `read_opencode_events` and
+`read_session_events` share their tail as one text in the C++ source. DuckDB has no private macros, so you can call them, but their columns
 can change in any version.
 
 ## Limits
