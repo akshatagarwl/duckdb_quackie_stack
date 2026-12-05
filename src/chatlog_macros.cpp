@@ -77,9 +77,11 @@ END
 
 // Running counts, one value per line 1..n: c[i] is the number of positions in pos (ascending) that are at
 // most i. One run of k per gap between two positions: O(n), where a list_filter per line is O(n^2).
+// pos is bound once (lambda p): a macro argument is text, so an argument such as list_transform(c, ...)
+// would run again for each k, which made a 32k-step file O(n^2) (M, T14).
 static const char *AGY_COUNTS_SQL = R"SQL((pos, n) AS
-flatten(list_transform(generate_series(0, len(pos)), lambda k: list_resize([]::BIGINT[],
-    CASE WHEN k = len(pos) THEN n + 1 ELSE pos[k + 1] END - CASE WHEN k = 0 THEN 1 ELSE pos[k] END, k)))
+list_transform([pos], lambda p: flatten(list_transform(generate_series(0, len(p)), lambda k: list_resize([]::BIGINT[],
+    CASE WHEN k = len(p) THEN n + 1 ELSE p[k + 1] END - CASE WHEN k = 0 THEN 1 ELSE p[k] END, k))))[1]
 )SQL";
 
 // The agy result pairing of one file, from the list of its lines: one struct per line (res, cid, tool) for
@@ -91,8 +93,8 @@ flatten(list_transform(generate_series(0, len(pos)), lambda k: list_resize([]::B
 // next call; a typed step that does not pair takes none, and no call gets two results. A GENERIC step
 // with no call left is still a result, with no call id. Each list_transform([x], lambda y: ...)[1] names
 // a value once for the steps below it; nothing here is a window, and no list_filter runs per line.
-// No lambda inside a lambda over the blocks or the lines refers to st. A per-call reduce that did made
-// a 32k-step file 42 s and 1.5 GB (M, T14); inferred cause: a captured list is copied per outer element.
+// Macro arguments are text: pass a named value (a lambda parameter), not an expression that a lambda
+// in the macro would run again per element (see quackie_stack_agy_counts).
 // Time: O(lines) plus, per block, its candidates x its calls (the k list grows by one per candidate).
 static const char *AGY_PAIR_SQL = R"SQL((ls) AS
 -- st: one small struct per line
@@ -113,13 +115,16 @@ list_transform([list_transform(ls, lambda x: CASE WHEN json_valid(x) AND json_ty
         list_transform([quackie_stack_agy_counts(list_transform(c, lambda x: x.b), len(q.pl))], lambda cb:
           -- k: per candidate, the call it takes, or NULL. One reduce per block, over its own candidates: the
           -- state (m, the calls taken; nm, the block's call names) is its own, so no lambda below holds st
-          list_transform([flatten(list_transform(generate_series(1, len(q.pl)), lambda b:
-              list_reduce(c[CASE WHEN b = 1 THEN 0 ELSE cb[b - 1] END + 1 : cb[b]], lambda acc, x:
+          list_transform([flatten(list_transform(list_transform(generate_series(1, len(q.pl)), lambda b:
+                -- element access, not a slice: c[lo:hi] per block made the file O(n^2) (M, T14)
+                struct_pack(cs := list_transform(generate_series(CASE WHEN b = 1 THEN 0 ELSE cb[b - 1] END + 1, cb[b]), lambda j: c[j]),
+                            nm := st[q.pl[b]].nm)), lambda bl:
+              list_reduce(bl.cs, lambda acc, x:
                   list_transform([acc.m < len(acc.nm) AND (x.t = 'GENERIC' OR lower(x.t) = acc.nm[acc.m + 1]
                                   OR (x.t = 'LIST_DIRECTORY' AND acc.nm[acc.m + 1] = 'list_dir')
                                   OR (x.t = 'CODE_ACTION' AND acc.nm[acc.m + 1] IN ('replace_file_content', 'write_to_file')))], lambda ok:
                     struct_pack(m := acc.m + ok::BIGINT, nm := acc.nm, k := list_append(acc.k, CASE WHEN ok THEN acc.m END)))[1],
-                struct_pack(m := 0::BIGINT, nm := st[q.pl[b]].nm, k := []::BIGINT[])).k))], lambda k:
+                struct_pack(m := 0::BIGINT, nm := bl.nm, k := []::BIGINT[])).k))], lambda k:
             -- ci[i]: the candidates at lines 1..i, so line i is candidate ci[i] when c[ci[i]].i = i
             list_transform([quackie_stack_agy_counts(list_transform(c, lambda x: x.i), len(st))], lambda ci:
               list_transform(generate_series(1, len(st)), lambda i:
