@@ -214,6 +214,7 @@ void AgyPairStepsFunction(DataChunk &args, ExpressionState &state, Vector &resul
 			}
 			Tri lower_eq = Tri::N;
 			if (t.valid && name.valid) {
+				// ASCII-only on purpose: agy step types are ASCII enum names (SQL lower is Unicode).
 				lower_eq = StringUtil::Lower(t.val.GetString()) == name.val.GetString() ? Tri::T : Tri::F;
 			}
 			Tri code_name = Tri::N;
