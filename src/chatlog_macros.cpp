@@ -1110,9 +1110,10 @@ static const std::string OC_BLOCKS_SQL =
 //
 // The fence. This is the only macro that reads the database. Each SELECT names one table by a string
 // literal and names its columns: session, project, message and part, and no other table. No *, no ATTACH
-// (an attach would show every table to the caller's later queries). Not read: share_url, permission,
-// revert, metadata and the summary columns of session; the account, control_account, credential and
-// session_share tables. test/sql/opencode_fence.test checks the definition and every output column.
+// (an attach would show every table to the caller's later queries). The columns read are those in OC_READ
+// in scripts/make_fixtures.py, the authority: the fixture holds a marker in every other column of the four
+// tables and in each of the tables not read (account, control_account, credential, session_share and
+// session_message). test/sql/opencode_fence.test checks the definition and every output column.
 static const char *OC_RECORDS_SQL = R"SQL(
 SELECT 'session' AS oc_table, s.id AS oc_session, s.id AS id, NULL::VARCHAR AS message_id, s.time_created AS time_created,
        json_object('parent_id', s.parent_id, 'project_id', s.project_id, 'directory', s.directory, 'title', s.title,
