@@ -543,3 +543,6 @@ write(PI / "quoted" / "--fixture--" / "2026-01-01T04-00-00-000Z_01900000-0000-70
     {"type": "session", "version": 3, "id": "01900000-0000-7000-8000-000000000020", "cwd": "/work/pi"},
     pi_msg("system", None, content="", sections={'a"b': "q", "c\\d": "r", "e/f": "s"}),
 ])
+
+# a file of only non-JSON lines (T13 item C): no record is recognised, so no runtime matches
+(DET / "not-json.jsonl").write_bytes(b'not json\nalso not json\n')

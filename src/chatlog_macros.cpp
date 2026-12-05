@@ -33,7 +33,7 @@
 // The runtime of a file is detected per file (quackie_stack_lines): pi when line 1 is a
 // {"type": "session"} header; agy when a record has step_index, a string type and an agy source;
 // claude-code when a record has type, uuid and message, or when every record is one the
-// Claude Code ledger names.
+// Claude Code ledger names and there is at least one record (a JSON object).
 //
 // read_session needs the markdown and duck_block_utils extensions. The others need only json.
 // A macro parameter replaces an unqualified column of the same name, so columns named
@@ -121,13 +121,14 @@ WITH files AS (
                                      AND x::JSON ->> '$.source' IN ('USER_EXPLICIT', 'USER_IMPLICIT', 'MODEL', 'SYSTEM', 'SYSTEM_SDK')
                                      AND json_exists(x, '$.step_index') END)), false) THEN 'agy'
                 WHEN coalesce(list_bool_or(list_transform(ks, lambda k: k[3] AND k[4] AND k[5])), false) THEN 'claude-code'
-                -- its own branch: CASE reads the dispositions only for a file no branch above matched
-                WHEN NOT coalesce(list_bool_or(list_transform(ls, lambda x:
+                -- its own branch: CASE reads the dispositions only for a file no branch above matched. The
+                -- result is NULL when no line is a JSON object (no record to recognise): no runtime matches
+                WHEN list_bool_or(list_transform(ls, lambda x:
                            CASE WHEN json_valid(x) AND json_type(x) = 'OBJECT'
                                 THEN quackie_stack_cc_disposition(x::JSON ->> '$.type',
                                        CASE x::JSON ->> '$.type' WHEN 'attachment' THEN x::JSON ->> '$.attachment.type'
                                                                  WHEN 'system' THEN x::JSON ->> '$.subtype' END,
-                                       x::JSON) = 'unknown' END)), false)
+                                       x::JSON) = 'unknown' END)) = false
                   THEN 'claude-code'
            END AS rt
     FROM shaped

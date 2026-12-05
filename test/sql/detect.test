@@ -69,3 +69,21 @@ statement error
 SELECT count(*) FROM read_session_events('test/data/detect/last-prompt.jsonl', runtime := 'claude');
 ----
 quackie_stack: unsupported runtime claude (runtimes: auto, claude-code, pi)
+
+# a file of only non-JSON lines has no recognised record: no runtime matches, as for unknown JSON (T13 item C)
+query TTII
+SELECT parse_filename(filename), runtime, unknown_records, invalid_records
+FROM read_session_list(['test/data/detect/unknown.jsonl', 'test/data/detect/not-json.jsonl']) ORDER BY ALL;
+----
+not-json.jsonl	NULL	0	2
+unknown.jsonl	NULL	1	0
+
+query TT
+SELECT DISTINCT runtime, disposition FROM read_session_ledger('test/data/detect/not-json.jsonl');
+----
+NULL	invalid
+
+statement error
+SELECT count(*) FROM read_session_events('test/data/detect/not-json.jsonl');
+----
+<REGEX>:.*quackie_stack: no runtime matches .*not-json.jsonl \(runtimes: claude-code, pi.*
