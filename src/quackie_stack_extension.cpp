@@ -7,6 +7,7 @@
 namespace duckdb {
 
 static void LoadInternal(ExtensionLoader &loader) {
+	RegisterAgyPair(loader);
 	RegisterChatlogMacros(loader);
 }
 

@@ -23,7 +23,7 @@
 //                                  result pairing) per line
 //   quackie_stack_cc_disposition   (scalar) the Claude Code disposition of one record
 //   quackie_stack_agy_pair         (scalar) the agy result pairing of the lines of one file
-//   quackie_stack_agy_counts       (scalar) running counts of a list of positions, for the pairing
+//   quackie_stack_agy_pair_steps   (C++ scalar, src/agy_pair.cpp) the pairing, from one struct per line
 //
 // opencode is a sqlite database, read live through the sqlite extension by its own entries:
 // read_opencode_ledger, read_opencode_events, read_opencode_list and read_opencode_session (db). Internal:
@@ -75,64 +75,16 @@ CASE
 END
 )SQL";
 
-// Running counts, one value per line 1..n: c[i] is the number of positions in pos (ascending) that are at
-// most i. One run of k per gap between two positions: O(n), where a list_filter per line is O(n^2).
-// pos is bound once (lambda p): a macro argument is text, so an argument such as list_transform(c, ...)
-// would run again for each k, which made a 32k-step file O(n^2) (M, T14).
-static const char *AGY_COUNTS_SQL = R"SQL((pos, n) AS
-list_transform([pos], lambda p: flatten(list_transform(generate_series(0, len(p)), lambda k: list_resize([]::BIGINT[],
-    CASE WHEN k = len(p) THEN n + 1 ELSE p[k + 1] END - CASE WHEN k = 0 THEN 1 ELSE p[k] END, k))))[1]
-)SQL";
-
 // The agy result pairing of one file, from the list of its lines: one struct per line (res, cid, tool) for
 // a candidate (a MODEL step that is not a planner step), else NULL. agy writes no call id, so results pair
-// with calls by file order (design 2.2). A block is a planner step with calls, up to the next one or the
-// next user step. In a block, call k's result is the first candidate after call k-1's result that is a
-// GENERIC step or a typed step of call k's tool (lower(type), LIST_DIRECTORY = list_dir, CODE_ACTION =
-// replace_file_content or write_to_file). So a GENERIC step and a typed step that pairs each take the
-// next call; a typed step that does not pair takes none, and no call gets two results. A GENERIC step
-// with no call left is still a result, with no call id. Each list_transform([x], lambda y: ...)[1] names
-// a value once for the steps below it; nothing here is a window, and no list_filter runs per line.
-// Macro arguments are text: pass a named value (a lambda parameter), not an expression that a lambda
-// in the macro would run again per element (see quackie_stack_agy_counts).
-// Time: O(lines) plus, per block, its candidates x its calls (the k list grows by one per candidate).
+// with calls by file order (design 2.2). The SQL reads one small struct per line; the pairing itself is the
+// C++ scalar quackie_stack_agy_pair_steps (src/agy_pair.cpp), which states the rule. In SQL the pairing was
+// a reduce under nested lambdas, and its bind cost was paid by every query, Claude Code too (M, T14).
 static const char *AGY_PAIR_SQL = R"SQL((ls) AS
--- st: one small struct per line
-list_transform([list_transform(ls, lambda x: CASE WHEN json_valid(x) AND json_type(x) = 'OBJECT'
+quackie_stack_agy_pair_steps(list_transform(ls, lambda x: CASE WHEN json_valid(x) AND json_type(x) = 'OBJECT'
     THEN struct_pack(t := x::JSON ->> '$.type', s := x::JSON ->> '$.source', si := x::JSON ->> '$.step_index',
                      nc := coalesce(json_array_length(x::JSON, '$.tool_calls'), 0)::BIGINT,
-                     nm := json_extract_string(x::JSON, '$.tool_calls[*].name')) END)], lambda st:
-  -- the lines of planner steps with calls (pl) and of user steps (ul), and their running counts
-  list_transform([struct_pack(
-      pl := list_filter(generate_series(1, len(st)), lambda i: st[i].t = 'PLANNER_RESPONSE' AND st[i].nc > 0),
-      ul := list_filter(generate_series(1, len(st)), lambda i: st[i].t = 'USER_INPUT'))], lambda q:
-    list_transform([struct_pack(pc := quackie_stack_agy_counts(q.pl, len(st)), uc := quackie_stack_agy_counts(q.ul, len(st)))], lambda w:
-      -- c: the candidates in a block, in line order: (i, its line; b, its block; t, its type)
-      list_transform([list_transform(list_filter(generate_series(1, len(st)), lambda i:
-          st[i].s = 'MODEL' AND st[i].t IS DISTINCT FROM 'PLANNER_RESPONSE' AND w.pc[i] > 0
-          AND (w.uc[i] = 0 OR q.ul[w.uc[i]] < q.pl[w.pc[i]])), lambda i: struct_pack(i := i, b := w.pc[i], t := st[i].t))], lambda c:
-        -- cb[b]: the candidates in blocks 1..b, so block b holds c[cb[b-1]+1 : cb[b]]
-        list_transform([quackie_stack_agy_counts(list_transform(c, lambda x: x.b), len(q.pl))], lambda cb:
-          -- k: per candidate, the call it takes, or NULL. One reduce per block, over its own candidates: the
-          -- state (m, the calls taken; nm, the block's call names) is its own, so no lambda below holds st
-          list_transform([flatten(list_transform(list_transform(generate_series(1, len(q.pl)), lambda b:
-                -- element access, not a slice: c[lo:hi] per block made the file O(n^2) (M, T14)
-                struct_pack(cs := list_transform(generate_series(CASE WHEN b = 1 THEN 0 ELSE cb[b - 1] END + 1, cb[b]), lambda j: c[j]),
-                            nm := st[q.pl[b]].nm)), lambda bl:
-              list_reduce(bl.cs, lambda acc, x:
-                  list_transform([acc.m < len(acc.nm) AND (x.t = 'GENERIC' OR lower(x.t) = acc.nm[acc.m + 1]
-                                  OR (x.t = 'LIST_DIRECTORY' AND acc.nm[acc.m + 1] = 'list_dir')
-                                  OR (x.t = 'CODE_ACTION' AND acc.nm[acc.m + 1] IN ('replace_file_content', 'write_to_file')))], lambda ok:
-                    struct_pack(m := acc.m + ok::BIGINT, nm := acc.nm, k := list_append(acc.k, CASE WHEN ok THEN acc.m END)))[1],
-                struct_pack(m := 0::BIGINT, nm := bl.nm, k := []::BIGINT[])).k))], lambda k:
-            -- ci[i]: the candidates at lines 1..i, so line i is candidate ci[i] when c[ci[i]].i = i
-            list_transform([quackie_stack_agy_counts(list_transform(c, lambda x: x.i), len(st))], lambda ci:
-              list_transform(generate_series(1, len(st)), lambda i:
-                CASE WHEN st[i].s = 'MODEL' AND st[i].t IS DISTINCT FROM 'PLANNER_RESPONSE' THEN struct_pack(
-                  res := st[i].t = 'GENERIC' OR (ci[i] > 0 AND c[ci[i]].i = i AND k[ci[i]] IS NOT NULL),
-                  cid := CASE WHEN ci[i] > 0 AND c[ci[i]].i = i THEN st[q.pl[c[ci[i]].b]].si || '.' || k[ci[i]] END,
-                  tool := CASE WHEN ci[i] > 0 AND c[ci[i]].i = i THEN st[q.pl[c[ci[i]].b]].nm[k[ci[i]] + 1] END) END
-              ))[1])[1])[1])[1])[1])[1])[1]
+                     nm := json_extract_string(x::JSON, '$.tool_calls[*].name')) END))
 )SQL";
 
 // The lines, with two per-file columns: is_pi and rt (the runtime). Both are computed once per
@@ -1341,7 +1293,6 @@ ORDER BY s.fn
 
 static const DefaultMacro CHATLOG_SCALAR_MACROS[] = {
     {DEFAULT_SCHEMA, "quackie_stack_cc_disposition", CC_DISPOSITION_SQL},
-    {DEFAULT_SCHEMA, "quackie_stack_agy_counts", AGY_COUNTS_SQL},
     {DEFAULT_SCHEMA, "quackie_stack_agy_pair", AGY_PAIR_SQL},
 };
 
