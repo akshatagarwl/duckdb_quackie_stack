@@ -201,7 +201,7 @@ Parameters: as for `read_session_lines`.
 
 `read_session_ledger` detects the runtime of each file, in this order. The other functions use it.
 
-1. **pi**: line 1 is a `{"type": "session"}` header.
+1. **pi**: the first line that is not blank is a `{"type": "session"}` header.
 2. **agy**: a record has `step_index`, a string `type`, and a `source` of `USER_EXPLICIT`,
    `USER_IMPLICIT`, `MODEL`, `SYSTEM` or `SYSTEM_SDK`.
 3. **claude-code**: a record has `type`, `uuid` and `message`, or every record is one that the
