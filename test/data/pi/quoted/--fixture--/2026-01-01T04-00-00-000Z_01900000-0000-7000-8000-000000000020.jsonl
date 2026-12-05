@@ -1,0 +1,2 @@
+{"type": "session", "version": 3, "id": "01900000-0000-7000-8000-000000000020", "cwd": "/work/pi"}
+{"type": "message", "id": "e0000301", "parentId": null, "timestamp": "2026-01-01T00:12:49.000Z", "message": {"role": "system", "content": "", "sections": {"a\"b": "q", "c\\d": "r", "e/f": "s"}, "timestamp": 1767225600768}}

@@ -512,10 +512,12 @@ WITH ln AS MATERIALIZED (
     FROM rec WHERE rtype = 'message' AND role = 'system'
 ), sysb AS (
     SELECT *,
-           -- concat_ws of all-NULL arguments is '', not NULL: nullif makes an empty body NULL
+           -- concat_ws of all-NULL arguments is '', not NULL: nullif makes an empty body NULL. A key is read
+           -- by a JSON pointer (~ and / escaped), so a key that holds a quote or a backslash is read too
            nullif(concat_ws(chr(10) || chr(10), nullif(trim(ctext, E' \t\r\n'), ''),
                      nullif(array_to_string(list_transform(ks, lambda k: '## ' || k || chr(10) || chr(10) ||
-                            coalesce(secs ->> ('$."' || k || '"'), '(removed)')), chr(10) || chr(10)), '')), '') AS body,
+                            coalesce(secs ->> ('/' || replace(replace(k, '~', '~0'), '/', '~1')), '(removed)')),
+                            chr(10) || chr(10)), '')), '') AS body,
            secs ->> '$.skills' AS skills_raw
     FROM sys
 ), ev AS (

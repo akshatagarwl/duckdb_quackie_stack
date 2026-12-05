@@ -131,3 +131,9 @@ query TTT
 SELECT kind, content, data FROM read_session_events('test/data/pi/sysempty/tool-change/*.jsonl') WHERE kind = 'system_prompt';
 ----
 system_prompt	(empty)	{"toolsAdded":null,"toolsRemoved":["bash"]}
+
+# a section key that holds a quote, a backslash or a slash is read by its name (T13 item B)
+query T
+SELECT replace(content, chr(10), '|') FROM read_session_events('test/data/pi/quoted/**/*.jsonl') WHERE kind = 'system_prompt';
+----
+## a"b||q||## c\d||r||## e/f||s

@@ -536,3 +536,10 @@ write(ROOT.parent / "orphan" / "b.jsonl", [
     user("Read it", "o2", origin="human"),
     asst("msg_o2", call("toolu_o2", "Read", file_path="/x/a.txt"), out=5, stop="tool_use"),
 ])
+
+# a pi section key that holds a quote or a backslash (T13 item B): the body names each key and its text
+PI_N[0] = 0x300
+write(PI / "quoted" / "--fixture--" / "2026-01-01T04-00-00-000Z_01900000-0000-7000-8000-000000000020.jsonl", [
+    {"type": "session", "version": 3, "id": "01900000-0000-7000-8000-000000000020", "cwd": "/work/pi"},
+    pi_msg("system", None, content="", sections={'a"b': "q", "c\\d": "r", "e/f": "s"}),
+])
