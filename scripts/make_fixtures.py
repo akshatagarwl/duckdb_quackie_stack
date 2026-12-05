@@ -521,3 +521,18 @@ for tbl, read in OC_READ.items():
     db.execute(f"UPDATE {tbl} SET {', '.join(f'{c} = ?' for c in cols)}", [f"FENCE-MARKER-{c}" for c in cols])
 db.commit()
 db.close()
+
+# Claude Code tool results and the tool of their call (T13 item A): a.jsonl answers its own call toolu_o1
+# and also holds a result for toolu_o2, a call that only b.jsonl makes. The tool comes from the call with
+# the same id in the same file, so the toolu_o2 result has no tool.
+SID, N[0] = "66666666-7777-8888-9999-000000000000", 0
+write(ROOT.parent / "orphan" / "a.jsonl", [
+    user("Run it", "o1", origin="human"),
+    asst("msg_o1", call("toolu_o1", "Bash", command="ls"), out=5, stop="tool_use"),
+    user([result("toolu_o1", "a.txt")], "o1"),
+    user([result("toolu_o2", "no call in this file")], "o1"),
+])
+write(ROOT.parent / "orphan" / "b.jsonl", [
+    user("Read it", "o2", origin="human"),
+    asst("msg_o2", call("toolu_o2", "Read", file_path="/x/a.txt"), out=5, stop="tool_use"),
+])

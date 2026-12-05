@@ -289,6 +289,13 @@ WITH ln AS MATERIALIZED (
            coalesce(j ->> '$.isCompactSummary' = 'true', false) AS is_compact,
            j ->> '$.promptId' AS prompt_id
     FROM msg
+), calls AS (
+    -- the tool of each call, by its id in its file: a tool result names it, as a pi result does
+    SELECT fn, p ->> '$.id' AS cid, any_value(p ->> '$.name') AS tname
+    FROM (SELECT fn, unnest(parts) AS p FROM rec
+          WHERE rtype = 'assistant' AND j ->> '$.isApiErrorMessage' IS DISTINCT FROM 'true')
+    WHERE p ->> '$.type' IN ('tool_use', 'server_tool_use') AND p ->> '$.id' IS NOT NULL
+    GROUP BY ALL
 ), opener AS (
     SELECT fn, prompt_id, min(source_seq) AS source_seq FROM rec
     WHERE rtype = 'user' AND prompt_id IS NOT NULL GROUP BY fn, prompt_id
@@ -320,9 +327,12 @@ WITH ln AS MATERIALIZED (
 ), upart AS (
     SELECT *, unnest(parts) AS part, generate_subscripts(parts, 1) - 1 AS i FROM urec
 ), ures AS (
-    SELECT *, CASE WHEN json_type(part, '$.content') = 'ARRAY' AND json_array_length(part, '$.content') > 0
-                   THEN CAST(part -> '$.content' AS JSON[]) ELSE [part -> '$.content'] END AS subs
-    FROM upart WHERE part ->> '$.type' = 'tool_result'
+    -- no call with the id in the file: tname is NULL
+    SELECT u.*, k.tname,
+           CASE WHEN json_type(u.part, '$.content') = 'ARRAY' AND json_array_length(u.part, '$.content') > 0
+                THEN CAST(u.part -> '$.content' AS JSON[]) ELSE [u.part -> '$.content'] END AS subs
+    FROM upart u LEFT JOIN calls k ON k.fn = u.fn AND k.cid = u.part ->> '$.tool_use_id'
+    WHERE u.part ->> '$.type' = 'tool_result'
 ), usub AS (
     SELECT *, unnest(subs) AS sub, generate_subscripts(subs, 1) - 1 AS n FROM ures
 ), apart AS (
@@ -345,7 +355,7 @@ WITH ln AS MATERIALIZED (
     FROM upart WHERE part ->> '$.type' IS DISTINCT FROM 'tool_result'
     UNION ALL
     -- tool results: one event per sub-part
-    SELECT fn, sid, source_seq, source_offset, (i * 1000 + n)::BIGINT, j, NULL, 'tool', 'tool_result', NULL,
+    SELECT fn, sid, source_seq, source_offset, (i * 1000 + n)::BIGINT, j, NULL, 'tool', 'tool_result', tname,
            part ->> '$.tool_use_id',
            CASE WHEN sub IS NULL OR json_type(sub) = 'VARCHAR' OR sub ->> '$.type' = 'text' THEN 'text' ELSE 'json' END,
            CASE WHEN json_type(sub) = 'VARCHAR' THEN sub ->> '$' WHEN sub ->> '$.type' = 'text' THEN sub ->> '$.text'

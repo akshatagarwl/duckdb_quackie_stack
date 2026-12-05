@@ -124,3 +124,28 @@ statement error
 SELECT * FROM read_session_events(getvariable('p'), runtime := 'pi');
 ----
 quackie_stack: unsupported runtime pi
+
+# a tool result names the tool of its call (the call with the same id in the same file), as pi does
+query TTT
+SELECT c.call_id, c.tool, r.tool FROM e c JOIN e r ON r.filename = c.filename AND r.call_id = c.call_id AND r.kind = 'tool_result'
+WHERE c.kind = 'tool_call' ORDER BY c.filename, c.seq, r.seq;
+----
+toolu_1	Bash	Bash
+toolu_2	Read	Read
+toolu_2	Read	Read
+toolu_agent	Agent	Agent
+toolu_3	Bash	Bash
+toolu_s1	Bash	Bash
+
+query I
+SELECT count(*) FROM e WHERE kind = 'tool_result' AND tool IS NULL;
+----
+0
+
+# no call with its id in the file: no tool, no error, also when another file makes that call
+query TTT
+SELECT parse_filename(filename), call_id, tool FROM read_session_events('test/data/claude/orphan/*.jsonl')
+WHERE kind = 'tool_result' ORDER BY ALL;
+----
+a.jsonl	toolu_o1	Bash
+a.jsonl	toolu_o2	NULL
