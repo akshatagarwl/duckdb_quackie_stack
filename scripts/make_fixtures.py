@@ -511,11 +511,14 @@ oc_msg(S1, oc_asst(m, (5, 3, 0, 0, 0)), [
 oc_session(S2, "Child session", parent=S1, n=1)
 m = oc_msg(S2, oc_user(), [oc_text("Count files")])
 oc_msg(S2, oc_asst(m, (3, 2, 0, 0, 0)), [oc_text("2 files")])
-# every session and project column that quackie_stack_opencode_records does not read holds a marker, text in
-# a numeric column too (sqlite keeps it), so test/sql/opencode_fence.test fails if an entry selects one
+# every session, project, message and part column that quackie_stack_opencode_records does not read holds a
+# marker, text in a numeric column too (sqlite keeps it), so test/sql/opencode_fence.test fails if an entry
+# selects one
 OC_READ = {"session": {"id", "project_id", "parent_id", "directory", "title", "version", "agent", "time_created",
                        "time_updated", "time_archived"},
-           "project": {"id", "worktree", "name", "time_created"}}
+           "project": {"id", "worktree", "name", "time_created"},
+           "message": {"id", "session_id", "time_created", "data"},
+           "part": {"id", "message_id", "session_id", "time_created", "data"}}
 for tbl, read in OC_READ.items():
     cols = [r[0] for r in db.execute(f"SELECT name FROM pragma_table_info('{tbl}')") if r[0] not in read]
     db.execute(f"UPDATE {tbl} SET {', '.join(f'{c} = ?' for c in cols)}", [f"FENCE-MARKER-{c}" for c in cols])

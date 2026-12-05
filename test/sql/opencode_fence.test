@@ -42,6 +42,16 @@ SELECT (SELECT count(*) FROM sqlite_scan(getvariable('db'), 'account') t WHERE c
 ----
 1	1	1	1	1
 
+# message and part: the one column the reader does not select, time_updated, holds a marker in every row
+query TII
+SELECT tbl, count(*), count(*) FILTER (time_updated = 'FENCE-MARKER-time_updated')
+FROM (SELECT 'message' AS tbl, time_updated FROM sqlite_scan(getvariable('db'), 'message')
+      UNION ALL SELECT 'part', time_updated FROM sqlite_scan(getvariable('db'), 'part'))
+GROUP BY tbl ORDER BY tbl;
+----
+message	13	13
+part	26	26
+
 statement ok
 RESET sqlite_all_varchar;
 
