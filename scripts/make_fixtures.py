@@ -546,3 +546,8 @@ write(PI / "quoted" / "--fixture--" / "2026-01-01T04-00-00-000Z_01900000-0000-70
 
 # a file of only non-JSON lines (T13 item C): no record is recognised, so no runtime matches
 (DET / "not-json.jsonl").write_bytes(b'not json\nalso not json\n')
+
+# a pi file with a blank first line (T13 item D): detection reads the first line that is not blank
+(DET / "pi-blank-first.jsonl").write_bytes(
+    b'\n{"type": "session", "version": 3, "id": "01900000-0000-7000-8000-000000000030", "cwd": "/w"}\n'
+    b'{"type": "message", "id": "e1", "parentId": null, "message": {"role": "user", "content": "hi"}}\n')

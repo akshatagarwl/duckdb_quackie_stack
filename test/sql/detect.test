@@ -87,3 +87,14 @@ statement error
 SELECT count(*) FROM read_session_events('test/data/detect/not-json.jsonl');
 ----
 <REGEX>:.*quackie_stack: no runtime matches .*not-json.jsonl \(runtimes: claude-code, pi.*
+
+# a pi file with a blank first line is pi: detection reads the first line that is not blank (T13 item D)
+query TTI
+SELECT runtime, session_id, count(*) FROM read_session_ledger('test/data/detect/pi-blank-first.jsonl') GROUP BY ALL;
+----
+pi	01900000-0000-7000-8000-000000000030	2
+
+query TT
+SELECT kind, content FROM read_session_events('test/data/detect/pi-blank-first.jsonl');
+----
+message	hi

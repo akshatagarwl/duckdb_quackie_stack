@@ -30,8 +30,8 @@
 //   quackie_stack_opencode_lines     those records per session, in order, with filename <db>#<session id>
 //   quackie_stack_ev_opencode        opencode parts to event rows
 //
-// The runtime of a file is detected per file (quackie_stack_lines): pi when line 1 is a
-// {"type": "session"} header; agy when a record has step_index, a string type and an agy source;
+// The runtime of a file is detected per file (quackie_stack_lines): pi when the first line that is not
+// blank is a {"type": "session"} header; agy when a record has step_index, a string type and an agy source;
 // claude-code when a record has type, uuid and message, or when every record is one the
 // Claude Code ledger names and there is at least one record (a JSON object).
 //
@@ -95,8 +95,11 @@ WITH files AS (
            nullif(regexp_extract(fn, '([^/]+)/\.system_generated/logs/[^/]+$', 1), '') AS agy_id
     FROM files
 ), headed AS (
-    -- a pi file: line 1 is the session header. Its id is the session id; the stem is <ts>_<id>
-    SELECT fn, ls, agy_id, agy_like, CASE WHEN json_valid(ls[1]) THEN ls[1]::JSON END AS j1 FROM split
+    -- a pi file: its first line that is not blank is the session header. Its id is the session id; the
+    -- stem is <ts>_<id>. Only a file whose line 1 is blank pays for the filter
+    SELECT fn, ls, agy_id, agy_like, CASE WHEN json_valid(h1) THEN h1::JSON END AS j1
+    FROM (SELECT *, CASE WHEN trim(ls[1], E' \t\r') <> '' THEN ls[1]
+                         ELSE list_filter(ls, lambda x: trim(x, E' \t\r') <> '')[1] END AS h1 FROM split)
 ), shaped AS (
     SELECT fn, ls, agy_id, agy_like,
            CASE WHEN j1 ->> '$.type' = 'session'
