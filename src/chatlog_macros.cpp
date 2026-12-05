@@ -832,6 +832,10 @@ WITH files AS (
     UNION ALL BY NAME
     -- no rows: it makes the check run for every file, also when no front gives a row
     SELECT fn FROM checked WHERE NOT ok
+    UNION ALL BY NAME
+    -- no rows: an unknown runtime name raises also when the input has no record, so no file to check
+    SELECT error('quackie_stack: unsupported runtime ' || runtime || ' (runtimes: auto, claude-code, pi)') AS fn
+    WHERE runtime NOT IN ('auto', 'claude-code', 'pi', 'agy')
 )SQL";
 static const std::string EVENTS_SQL = std::string(EVENTS_HEAD) + EVENTS_TAIL;
 

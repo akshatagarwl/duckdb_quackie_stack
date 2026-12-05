@@ -98,3 +98,9 @@ query TT
 SELECT kind, content FROM read_session_events('test/data/detect/pi-blank-first.jsonl');
 ----
 message	hi
+
+# an unknown runtime name raises also when the input has no records (T13 item E)
+statement error
+SELECT count(*) FROM read_session_events('test/data/detect/empty.jsonl', runtime := 'bogus');
+----
+quackie_stack: unsupported runtime bogus (runtimes: auto, claude-code, pi)
