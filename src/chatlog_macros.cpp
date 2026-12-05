@@ -786,8 +786,8 @@ WITH files AS (
 ), checked AS MATERIALIZED (
     -- MATERIALIZED, and the check in the select list: a filter on rt must not skip the check
     SELECT fn, rt, CASE WHEN runtime NOT IN ('auto', 'claude-code', 'pi', 'agy')
-                 -- the list keeps its a9e0233 text: test/sql/detect.test pins it (departure d)
-                 THEN error('quackie_stack: unsupported runtime ' || runtime || ' (runtimes: auto, claude-code, pi)')
+                 -- the list names every runtime the check takes: test/sql/detect.test pins it
+                 THEN error('quackie_stack: unsupported runtime ' || runtime || ' (runtimes: auto, claude-code, pi, agy)')
                WHEN rt IS NULL
                  THEN error('quackie_stack: no runtime matches ' || fn || ' (runtimes: claude-code, pi, agy)')
                WHEN rt NOT IN ('claude-code', 'pi', 'agy')
@@ -810,7 +810,7 @@ WITH files AS (
     SELECT fn FROM checked WHERE NOT ok
     UNION ALL BY NAME
     -- no rows: an unknown runtime name raises also when the input has no record, so no file to check
-    SELECT error('quackie_stack: unsupported runtime ' || runtime || ' (runtimes: auto, claude-code, pi)') AS fn
+    SELECT error('quackie_stack: unsupported runtime ' || runtime || ' (runtimes: auto, claude-code, pi, agy)') AS fn
     WHERE runtime NOT IN ('auto', 'claude-code', 'pi', 'agy')
 )SQL";
 static const std::string EVENTS_SQL = std::string(EVENTS_HEAD) + EVENTS_TAIL;
