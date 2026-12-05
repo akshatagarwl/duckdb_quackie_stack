@@ -370,6 +370,25 @@ agy_file(2, "transcript.jsonl", [agy_step("USER_INPUT", "USER_EXPLICIT", content
 AGY_N[0] = 0
 agy_file(3, "transcript_full.jsonl", [agy_step("USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nHello\n</USER_REQUEST>"),
                                       agy_step("PLANNER_RESPONSE", "MODEL", content="Hi", **agy_tokens(1, 1, 0))])
+# the call slots (design 2.2, the lead's rule of 2026-12-05): a GENERIC step and a typed step that pairs
+# each take the next slot; a typed step that does not pair takes none. Conversation 4: RUN_COMMAND meets
+# call 0 (view_file), does not pair, so the GENERIC step after it is the result of call 0. Conversation 5:
+# VIEW_FILE pairs with call 0, so the GENERIC step after it is the result of call 1: one call never gets
+# two results. In their own folder: the agy/brain globs of the other tests do not read them
+AGY_N[0] = 0
+write(PI.parent / "agy_pair" / "brain" / "00000000-0000-4000-8000-000000000004" / ".system_generated" / "logs" / "transcript.jsonl",
+      [agy_step("USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nRead and run\n</USER_REQUEST>"),
+       agy_step("PLANNER_RESPONSE", "MODEL", tool_calls=[agy_call("view_file", AbsolutePath="/x/d.txt"),
+                                                        agy_call("run_command", CommandLine="pwd")]),
+       agy_step("RUN_COMMAND", "MODEL", content="typed step, not the result of call 0"),
+       agy_step("GENERIC", "MODEL", content="1: d")])
+AGY_N[0] = 0
+write(PI.parent / "agy_pair" / "brain" / "00000000-0000-4000-8000-000000000005" / ".system_generated" / "logs" / "transcript.jsonl",
+      [agy_step("USER_INPUT", "USER_EXPLICIT", content="<USER_REQUEST>\nRead and run\n</USER_REQUEST>"),
+       agy_step("PLANNER_RESPONSE", "MODEL", tool_calls=[agy_call("view_file", AbsolutePath="/x/e.txt"),
+                                                        agy_call("run_command", CommandLine="pwd")]),
+       agy_step("VIEW_FILE", "MODEL", content="1: e"),
+       agy_step("GENERIC", "MODEL", content="/work/agy")])
 
 # runtime detection, one file per case
 DET = PI.parent / "detect"

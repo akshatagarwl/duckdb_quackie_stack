@@ -1,0 +1,45 @@
+# name: test/sql/agy_pairing.test
+# description: agy call slots: a GENERIC step and a typed step that pairs take the next slot; a typed step that does not pair takes none
+# group: [sql]
+
+require quackie_stack
+
+require json
+
+statement ok
+SET VARIABLE p = 'test/data/agy_pair/brain/00000000-0000-4000-8000-000000000004/.system_generated/logs/transcript.jsonl';
+
+statement ok
+CREATE TABLE e AS SELECT * FROM read_session_events(getvariable('p'));
+
+# the RUN_COMMAND step meets call 0 (view_file): no pair, no event, and no slot. The GENERIC step after it
+# is the result of call 0, not of call 1
+query ITTT
+SELECT source_seq, call_id, tool, data::JSON ->> '$.paired' FROM e WHERE kind = 'tool_result' ORDER BY seq;
+----
+4	1.0	view_file	order
+
+# call 1 (run_command) has no result
+query T
+SELECT list(call_id ORDER BY seq)::VARCHAR FROM e c WHERE kind = 'tool_call'
+AND NOT EXISTS (SELECT 1 FROM e r WHERE r.kind = 'tool_result' AND r.call_id = c.call_id);
+----
+[1.1]
+
+# the ledger: the unpaired typed step is unknown, the GENERIC step is emitted
+query ITT
+SELECT source_seq, record_type, disposition FROM read_session_ledger(getvariable('p')) WHERE source_seq >= 3 ORDER BY source_seq;
+----
+3	RUN_COMMAND	unknown
+4	GENERIC	emitted
+
+# conversation 5: VIEW_FILE pairs with call 0 and takes its slot, so the GENERIC step after it is the
+# result of call 1. One call never gets two results
+statement ok
+SET VARIABLE p5 = 'test/data/agy_pair/brain/00000000-0000-4000-8000-000000000005/.system_generated/logs/transcript.jsonl';
+
+query ITT
+SELECT source_seq, call_id, tool FROM read_session_events(getvariable('p5')) WHERE kind = 'tool_result' ORDER BY seq;
+----
+3	1.0	view_file
+4	1.1	run_command
