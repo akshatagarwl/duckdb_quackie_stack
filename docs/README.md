@@ -208,6 +208,7 @@ Parameters: as for `read_session_lines`.
    Claude Code ledger names (for example, a file that holds only a `last-prompt` record).
 
 A file of JSON records that matches none gives an error that lists the runtimes.
+A file with no JSON record (only lines that are not JSON) gives that error too.
 An empty file and a file of blank lines have no records, so they give no events and no error.
 
 ### pi
