@@ -248,7 +248,9 @@ WITH ln AS MATERIALIZED (
     SELECT l.filename AS fn, l.session_id AS sid, l.source_seq, l.source_offset, l.j,
            l.j ->> '$.type' AS rtype, l.j ->> '$.attachment.type' AS atype,
            parse_filename(l.filename, true) AS stem
-    FROM read_session_lines(src, subagents := subagents) l
+    -- only_rt: read_session_events filters each front to the files of its runtime, but that filter does
+    -- not reach the lines, so without it this front parsed every pi and agy line too
+    FROM quackie_stack_lines(src, subagents := subagents, only_rt := 'claude-code') l
     WHERE (l.j ->> '$.type' IN ('user', 'assistant', 'attachment')
            OR (l.j ->> '$.type' = 'system' AND l.j ->> '$.subtype' IN ('model_refusal_fallback', 'model_refusal_no_fallback')))
 ), msg AS (
@@ -454,7 +456,7 @@ WITH ln AS (
                  "details": "JSON", "nestedCalls": "JSON", "errorMessage": "VARCHAR", "command": "VARCHAR",
                  "output": "VARCHAR", "exitCode": "JSON", "cancelled": "JSON", "truncated": "JSON",
                  "toolsAdded": "JSON", "toolsRemoved": "JSON", "sections": "JSON", "content": "JSON"}}') AS r
-    FROM quackie_stack_lines(src, subagents := subagents) l
+    FROM quackie_stack_lines(src, subagents := subagents, only_rt := 'pi') l
     -- a JSON object, tested without l.j: its cast and json_type parse each line twice more
     WHERE l.is_pi AND json_valid(l.line_text) AND starts_with(ltrim(l.line_text, E' \t\r\n'), '{')
 ), lnf AS (
