@@ -837,24 +837,30 @@ static const char *SESSIONS_SQL = R"SQL(
 WITH rl AS MATERIALIZED (
     SELECT * FROM read_session_ledger(src, subagents := subagents)
 ), r AS (
+    -- each record is parsed once, into the fields read below (as in quackie_stack_ev_pi: a path read
+    -- per field held a parse of the whole file per field). record stays text for calls
     SELECT rl.filename AS fn, rl.session_id AS sid, rl.runtime AS rt, rl.source_seq, rl.disposition, rl.record_type,
-           CASE WHEN rl.disposition <> 'invalid' THEN rl.record::JSON END AS j
+           rl.record,
+           CASE WHEN rl.disposition <> 'invalid'
+                THEN json_transform(rl.record, '{"name": "VARCHAR", "customTitle": "VARCHAR", "agentName": "VARCHAR",
+                         "aiTitle": "VARCHAR", "parentSession": "VARCHAR", "created_at": "VARCHAR",
+                         "timestamp": "VARCHAR", "cwd": "VARCHAR", "gitBranch": "VARCHAR"}') END AS j
     FROM rl
 ), s AS (
     SELECT fn, sid, any_value(rt) AS rt,
            CASE WHEN any_value(rt) = 'pi'
-                THEN arg_max(nullif(trim(j ->> '$.name'), ''), source_seq) FILTER (record_type = 'session_info')
+                THEN arg_max(nullif(trim(j.name), ''), source_seq) FILTER (record_type = 'session_info')
                 ELSE
-           coalesce(arg_max(coalesce(j ->> '$.customTitle', j ->> '$.agentName'), source_seq)
+           coalesce(arg_max(coalesce(j.customTitle, j.agentName), source_seq)
                       FILTER (record_type IN ('custom-title', 'agent-name')),
-                    arg_max(j ->> '$.aiTitle', source_seq) FILTER (record_type = 'ai-title')) END AS title,
+                    arg_max(j.aiTitle, source_seq) FILTER (record_type = 'ai-title')) END AS title,
            -- a pi fork names its parent file in the header
-           arg_min(j ->> '$.parentSession', source_seq) FILTER (rt = 'pi' AND record_type = 'session') AS parent_file,
+           arg_min(j.parentSession, source_seq) FILTER (rt = 'pi' AND record_type = 'session') AS parent_file,
            -- agy steps have created_at, not timestamp
-           min(CASE WHEN rt = 'agy' THEN j ->> '$.created_at' ELSE j ->> '$.timestamp' END) AS started_at,
-           max(CASE WHEN rt = 'agy' THEN j ->> '$.created_at' ELSE j ->> '$.timestamp' END) AS ended_at,
-           arg_min(j ->> '$.cwd', source_seq) AS cwd,
-           arg_max(j ->> '$.gitBranch', source_seq) AS git_branch,
+           min(CASE WHEN rt = 'agy' THEN j.created_at ELSE j.timestamp END) AS started_at,
+           max(CASE WHEN rt = 'agy' THEN j.created_at ELSE j.timestamp END) AS ended_at,
+           arg_min(j.cwd, source_seq) AS cwd,
+           arg_max(j.gitBranch, source_seq) AS git_branch,
            count(*) FILTER (disposition = 'unknown') AS unknown_records,
            count(*) FILTER (disposition = 'invalid') AS invalid_records
     FROM r GROUP BY fn, sid
@@ -867,10 +873,12 @@ WITH rl AS MATERIALIZED (
     WHERE subagents AND ends_with(m.filename, '.meta.json')
 ), calls AS (
     SELECT call_id, min(sid) AS sid FROM (
+        -- only a subagent with a .meta.json file looks its call up: no other input parses the content
         SELECT sid, unnest(list_transform(
-                   list_filter(CAST(j -> '$.message.content' AS JSON[]), lambda p: p ->> '$.type' = 'tool_use'),
+                   list_filter(CAST(record::JSON -> '$.message.content' AS JSON[]), lambda p: p ->> '$.type' = 'tool_use'),
                    lambda p: p ->> '$.id')) AS call_id
-        FROM r WHERE record_type = 'assistant' AND json_type(j, '$.message.content') = 'ARRAY'
+        FROM r WHERE record_type = 'assistant' AND j IS NOT NULL AND EXISTS (SELECT 1 FROM meta)
+                 AND json_type(record, '$.message.content') = 'ARRAY'
     ) GROUP BY call_id
 )
 SELECT s.sid AS session_id, s.rt AS runtime,
